@@ -180,6 +180,11 @@ const startProtocolRelativeImageServer = async (imagePath) => {
     "const imagePath = workerData.imagePath",
     "const svg = Buffer.from('<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 360\"></svg>')",
     "const server = http.createServer((req, res) => {",
+    "  if (req.url === '/chunked.svg') {",
+    "    res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Transfer-Encoding': 'chunked' })",
+    "    res.end(svg)",
+    "    return",
+    "  }",
     "  if (req.url === '/diagram.svg') {",
     "    res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Content-Length': svg.length })",
     "    res.end(svg)",
@@ -244,21 +249,16 @@ const startProtocolRelativeImageServer = async (imagePath) => {
   const stop = async () => {
     if (stopped) return
     await new Promise((resolve) => {
-      let resolved = false
-      const finish = () => {
-        if (resolved) return
-        resolved = true
+      const timeout = setTimeout(() => worker.terminate(), 1000)
+      worker.once('exit', () => {
+        clearTimeout(timeout)
         resolve()
-      }
-      worker.once('exit', () => finish())
+      })
       worker.postMessage('stop')
-      setTimeout(() => {
-        worker.terminate().finally(() => finish())
-      }, 1000)
     })
   }
 
-  return { worker, port, stop }
+  return { port, stop }
 }
 
 console.log('===========================================================')
@@ -403,6 +403,25 @@ try {
   const hRemoteSvg = mdProtocolRelativeRemote.render(`![Diagram](http://127.0.0.1:${protocolRelativeServer.port}/diagram.svg)`)
   assert.match(hRemoteSvg, /width="640"/)
   assert.match(hRemoteSvg, /height="360"/)
+
+  const baseUrl = `http://127.0.0.1:${protocolRelativeServer.port}`
+  const fractionalTimeout = mdit().use(mditRendererImage, { remoteTimeout: 1500.5 })
+  assert.match(fractionalTimeout.render(`![](${baseUrl}/diagram.svg)`), /width="640"/)
+  const limited = mdit().use(mditRendererImage, { remoteMaxBytes: 16 })
+  for (const file of ['diagram.svg', 'chunked.svg']) {
+    const url = `${baseUrl}/${file}`
+    const html = limited.render(`![](${url}) ![](${url})`)
+    assert.doesNotMatch(html, /\s(?:width|height)="/)
+    const messages = protocolRelativeErrors.filter((message) => message.endsWith(url))
+    assert.strictEqual(messages.length, 1)
+    assert.match(messages[0], /too large/)
+  }
+  const missingUrl = `${baseUrl}/missing.jpg`
+  const suppressed = mdit().use(mditRendererImage, { suppressErrors: 'remote' })
+  suppressed.render(`![](${missingUrl})`)
+  assert.ok(!protocolRelativeErrors.some((message) => message.endsWith(missingUrl)))
+  limited.render(`![](${missingUrl})`)
+  assert.ok(protocolRelativeErrors.includes(`[renderer-image] Can't load image (HTTP 404): ${missingUrl}`))
 } catch (error) {
   pass = false
   console.log('incorrect(protocol-relative remote fallback): ')

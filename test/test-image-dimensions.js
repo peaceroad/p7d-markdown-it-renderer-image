@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import mdit from 'markdown-it'
 import mditRendererImage from '../index.js'
 import { getSvgDimensionsFromData } from '../script/svg-dimensions.js'
@@ -51,9 +52,12 @@ const createJpegWithLargeMetadata = (width, height) => {
 
 const createWebp = (width, height) => {
   const bytes = new Uint8Array(30)
+  const view = new DataView(bytes.buffer)
   bytes.set(new TextEncoder().encode('RIFF'))
+  view.setUint32(4, bytes.byteLength - 8, true) // RIFF payload size
   bytes.set(new TextEncoder().encode('WEBP'), 8)
   bytes.set(new TextEncoder().encode('VP8X'), 12)
+  view.setUint32(16, 10, true) // VP8X payload size
   setUint24LE(bytes, 24, width - 1)
   setUint24LE(bytes, 27, height - 1)
   return bytes
@@ -99,6 +103,48 @@ try {
     const html = md.render(`![sample](${filename})`)
     assert.match(html, new RegExp(`width="${width}"`))
     assert.match(html, new RegExp(`height="${height}"`))
+  }
+
+  // Cache intrinsic dimensions by resolved path, never the per-token resize.
+  const sampleUrl = pathToFileURL(path.join(tempDir, 'sample.png')).href
+  const aliases = `![](sample.png) ![](sample.png?v=2#top "resize:50%") ![](./sample.png) ![](${sampleUrl})`
+  const originalOpenSync = fs.openSync
+  try {
+    for (const cacheMax of [0, 1]) {
+      let opens = 0
+      let pathReads = 0
+      fs.openSync = (...args) => {
+        opens += 1
+        return originalOpenSync(...args)
+      }
+      const renderer = mdit().use(mditRendererImage, { cacheMax, resize: true })
+      // markdown-it blocks file: by default. Allow just this temporary fixture.
+      const validateLink = renderer.validateLink
+      renderer.validateLink = (url) => url === sampleUrl || validateLink(url)
+      const env = {
+        get mdPath() {
+          pathReads += 1
+          return tempDir
+        },
+      }
+      for (let render = 1; render <= 2; render++) {
+        const html = renderer.render(aliases, env)
+        assert.deepStrictEqual(html.match(/width="\d+"/g), ['width="320"', 'width="160"', 'width="320"', 'width="320"'])
+        assert.strictEqual(opens, render * (cacheMax ? 1 : 4))
+        assert.strictEqual(pathReads, render)
+      }
+      opens = 0
+      renderer.render('![](sample.png) ![](sample.gif) ![](sample.png)', env)
+      assert.strictEqual(opens, 3, 'cacheMax limits image data to one entry or less')
+
+      opens = 0
+      const quiet = mdit().use(mditRendererImage, { cacheMax, suppressErrors: 'local' })
+      const invalid = quiet.render('![](invalid.png) ![](invalid.png?again)', env)
+      assert.doesNotMatch(invalid, /\s(?:width|height)="/)
+      assert.strictEqual(opens, cacheMax ? 1 : 2, 'failed reads use the same cache limit')
+    }
+  } finally {
+    fs.openSync = originalOpenSync
   }
 
   let localBytesRead = 0

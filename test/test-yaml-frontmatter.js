@@ -342,6 +342,13 @@ local:
   assert.strictEqual(fmDotted.lmd, 'C:/Users/me/Pictures/')
   assert.strictEqual(fmDotted.imageScaleResizeValue, '50%')
 
+  for (const [prefix, expected] of [['images/', 'cat-runaway.jpg'], ['../images/', 'images/cat-runaway.jpg']]) {
+    const html = mdFrontmatter.render('![](./images/cat-runaway.jpg?v=1#top)', {
+      frontmatter: { url: 'https://example.com/article/', 'images.stripLocalPrefix': prefix },
+    })
+    assert.strictEqual(html, `<p><img src="https://example.com/article/${expected}?v=1#top" alt="" width="400" height="300"></p>\n`)
+  }
+
   const hDottedBase = mdFrontmatter.render('![Alt](cat.jpg)', {
     frontmatter: {
       'page.url': 'https://example.com/page',
@@ -419,6 +426,9 @@ try {
   assert.strictEqual(normalizeRelativePath('/../cat.jpg'), '/cat.jpg')
   assert.strictEqual(normalizeRelativePath('/a/./b'), '/a/b')
   assert.strictEqual(normalizeRelativePath('a//b'), 'a/b')
+  assert.strictEqual(normalizeRelativePath('./img/../../icons/../cat.png?x=/../#a'), '../cat.png?x=/../#a')
+  assert.strictEqual(normalizeRelativePath('/img/../../.hidden/.../cat.png'), '/.hidden/.../cat.png')
+  assert.strictEqual(normalizeRelativePath('file:///a/b/../c/.'), 'file:///a/c')
   assert.strictEqual(normalizeRelativePath('https://example.com/a/../b'), 'https://example.com/b')
   assert.strictEqual(normalizeRelativePath('https://example.com/../b'), 'https://example.com/b')
   assert.strictEqual(normalizeRelativePath('//example.com/a/../b?x=/../#top'), '//example.com/b?x=/../#top')

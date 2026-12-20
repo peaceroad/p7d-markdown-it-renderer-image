@@ -20,43 +20,14 @@ const htmlFileReg = /\.(html|htm|xhtml)$/i
 const urlPathReg = /^([a-z][a-z0-9+.-]*:\/\/)(.*)/i
 const neverMatchReg = /a^/
 const allowedOutputUrlModes = Object.freeze(new Set(['absolute', 'protocol-relative', 'path-only']))
-const slashCharCode = 47
-const dotCharCode = 46
+// Only a leading "./", repeated/trailing slash or a dot segment needs a path rebuild.
+const pathNormalizationReg = /^\.(?:$|\/)|\/(?:$|\/|\.{1,2}(?:$|\/))/
 const lowerRCharCode = 114
 const upperRCharCode = 82
 const katakanaRiCharCode = 12522
 const yamlFrontmatterFenceLf = '---\n'
 const yamlFrontmatterFenceCrLf = '---\r\n'
 const windowsDriveSegmentReg = /^[A-Za-z]:$/
-
-const needsPathNormalization = (text) => {
-  const len = text.length
-  if (len === 0) return false
-  if (text === '.') return true
-  if (text === '/') return true
-  if (len >= 2 && text.charCodeAt(0) === dotCharCode && text.charCodeAt(1) === slashCharCode) return true
-  if (len > 1 && text.charCodeAt(len - 1) === slashCharCode) return true
-
-  for (let i = 0; i < len; i += 1) {
-    if (text.charCodeAt(i) !== slashCharCode) continue
-    const next = i + 1
-    if (next >= len) continue
-    const nextCode = text.charCodeAt(next)
-    if (nextCode === slashCharCode) return true
-    if (nextCode !== dotCharCode) continue
-
-    const afterDot = next + 1
-    if (afterDot >= len) return true // '/.'
-    const afterDotCode = text.charCodeAt(afterDot)
-    if (afterDotCode === slashCharCode) return true // '/./'
-    if (afterDotCode !== dotCharCode) continue
-
-    const afterDoubleDot = afterDot + 1
-    if (afterDoubleDot >= len) return true // '/..'
-    if (text.charCodeAt(afterDoubleDot) === slashCharCode) return true // '/../'
-  }
-  return false
-}
 
 const toText = (value) => {
   if (typeof value === 'string') return value
@@ -238,7 +209,6 @@ const hasSpecialScheme = (value) => specialSchemeReg.test(toText(value))
 const isAbsolutePath = (value) => {
   const text = toText(value)
   if (!text) return false
-  if (text.startsWith('//')) return true
   if (text.startsWith('/')) return true
   return windowsAbsolutePathReg.test(text)
 }
@@ -246,7 +216,6 @@ const toFileUrl = (value) => {
   const text = toText(value)
   if (!text) return ''
   const normalized = text.replace(/\\/g, '/')
-  if (!normalized) return ''
   if (normalized.startsWith('//')) {
     const without = normalized.replace(/^\/+/, '')
     if (!without) return 'file:///'
@@ -281,23 +250,25 @@ const startsWithYamlFrontmatter = (value) => {
 }
 
 const normalizePathPart = (value, isAbsolute) => {
-  const segments = value.split('/')
-  const normalized = []
-
-  for (const segment of segments) {
+  const segments = []
+  let start = 0
+  while (start < value.length) {
+    const slash = value.indexOf('/', start)
+    const end = slash < 0 ? value.length : slash
+    const segment = value.slice(start, end)
+    start = end + 1
     if (!segment || segment === '.') continue
     if (segment === '..') {
-      if (normalized.length > 0 && normalized[normalized.length - 1] !== '..') {
-        normalized.pop()
-      } else if (!isAbsolute) {
-        normalized.push(segment)
+      if (segments.length && segments[segments.length - 1] !== '..') {
+        segments.pop()
+        continue
       }
-      continue
+      if (isAbsolute) continue
     }
-    normalized.push(segment)
+    segments.push(segment)
   }
 
-  const joined = normalized.join('/')
+  const joined = segments.join('/')
   return isAbsolute ? `/${joined}` : joined
 }
 
@@ -306,7 +277,7 @@ const normalizeAbsoluteUrlPath = (prefix, remainder, suffix) => {
   if (pathStart < 0) return prefix + remainder + suffix
   const authority = remainder.slice(0, pathStart)
   const pathPart = remainder.slice(pathStart)
-  if (!needsPathNormalization(pathPart)) return prefix + remainder + suffix
+  if (!pathNormalizationReg.test(pathPart)) return prefix + remainder + suffix
   return prefix + authority + normalizePathPart(pathPart, true) + suffix
 }
 
@@ -315,14 +286,14 @@ const normalizeRelativePath = (path) => {
   if (!text) return text
   const clean = stripQueryHash(text)
   const suffix = text.slice(clean.length)
-  const urlSchemeMatch = clean.match(urlPathReg)
+  const urlSchemeMatch = clean.includes('://') && clean.match(urlPathReg)
   if (urlSchemeMatch) {
     return normalizeAbsoluteUrlPath(urlSchemeMatch[1], urlSchemeMatch[2], suffix)
   }
   if (clean.startsWith('//')) {
     return normalizeAbsoluteUrlPath('//', clean.slice(2), suffix)
   }
-  if (!needsPathNormalization(clean)) return text
+  if (!pathNormalizationReg.test(clean)) return text
   return normalizePathPart(clean, clean.startsWith('/')) + suffix
 }
 
@@ -485,11 +456,9 @@ const parseImageScale = (value) => {
   if (!Number.isFinite(numericValue) || numericValue <= 0) return null
   return Math.min(numericValue, 1)
 }
-const normalizeConditionalResizeNumber = (value, allowZero = false) => {
+const normalizeConditionalResizeMinimum = (value) => {
   const numeric = Number(value)
-  if (!Number.isFinite(numeric)) return 0
-  if (allowZero) return numeric >= 0 ? numeric : 0
-  return numeric > 0 ? numeric : 0
+  return Number.isFinite(numeric) && numeric >= 0 ? numeric : 0
 }
 const normalizeConditionalResizeTarget = (value) => {
   const numeric = Math.round(Number(value))
@@ -509,8 +478,8 @@ const normalizeConditionalResize = (value, onWarning = null) => {
     if (warn) warn(`Ignoring conditionalResize because orientation must be "portrait" or "landscape".`)
     return null
   }
-  const minWidth = normalizeConditionalResizeNumber(value.minWidth, true)
-  const minHeight = normalizeConditionalResizeNumber(value.minHeight, true)
+  const minWidth = normalizeConditionalResizeMinimum(value.minWidth)
+  const minHeight = normalizeConditionalResizeMinimum(value.minHeight)
   const targetWidth = normalizeConditionalResizeTarget(value.targetWidth)
   const targetHeight = normalizeConditionalResizeTarget(value.targetHeight)
   if ((targetWidth > 0) === (targetHeight > 0)) {
@@ -597,14 +566,10 @@ const setImgSize = (
       h = Math.round(h * resizeInfo.value / w)
       w = Math.round(resizeInfo.value)
     }
-  }
-  const hasExplicitResize = !!resizeInfo
-  const hasExplicitImageScale = !hasExplicitResize && Number.isFinite(imageScale) && imageScale > 0
-  if (hasExplicitImageScale) {
+  } else if (Number.isFinite(imageScale) && imageScale > 0) {
     w = Math.round(w * imageScale)
     h = Math.round(h * imageScale)
-  }
-  if (!hasExplicitResize && !hasExplicitImageScale && conditionalResize) {
+  } else if (conditionalResize) {
     const {
       orientation = '',
       minWidth = 0,
@@ -659,20 +624,12 @@ const getFrontmatter = (frontmatter, option = {}) => {
   const resolvedLmd = resolveFrontmatterAlias(frontmatter, 'local.markdownDir', localMarkdownDirFrontmatterAliases, option)
   const resolvedImageScale = resolveFrontmatterAlias(frontmatter, 'images.scale', imageScaleFrontmatterAliases, option)
 
-  let lid = toText(resolvedLid.value)
-  if (lid) lid = lid.replace(/\\/g, '/')
-  if (lid) {
-    if (!lid.endsWith('/')) lid += '/'
-    if (lid.startsWith('./')) lid = lid.slice(2)
-  }
-  const url = ensureTrailingSlash(toText(resolvedUrl.value))
-  const urlimage = ensureTrailingSlash(toText(resolvedUrlImage.value))
-  const urlimagebase = ensureTrailingSlash(toText(resolvedUrlImageBase.value))
-  let lmd = toText(resolvedLmd.value)
-  if (lmd) lmd = lmd.replace(/\\/g, '/')
-  if (lmd) {
-    if (!lmd.endsWith('/')) lmd += '/'
-  }
+  let lid = ensureTrailingSlash(toText(resolvedLid.value).replace(/\\/g, '/'))
+  if (lid.startsWith('./')) lid = lid.slice(2)
+  const url = ensureTrailingSlash(resolvedUrl.value)
+  const urlimage = ensureTrailingSlash(resolvedUrlImage.value)
+  const urlimagebase = ensureTrailingSlash(resolvedUrlImageBase.value)
+  const lmd = ensureTrailingSlash(toText(resolvedLmd.value).replace(/\\/g, '/'))
   const imageScale = parseImageScale(resolvedImageScale.value)
   const imageScaleResizeValue = Number.isFinite(imageScale) && imageScale > 0
     ? formatPercent(imageScale * 100)

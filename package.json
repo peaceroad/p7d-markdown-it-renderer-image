@@ -37,12 +37,12 @@
   },
   "homepage": "https://github.com/peaceroad/p7d-markdown-it-renderer-image#readme",
   "dependencies": {
-    "image-dimensions": "^2.5.1",
-    "sync-fetch": "^0.6.0"
+    "image-dimensions": "^2.6.0",
+    "sync-fetch": "^0.7.1"
   },
   "devDependencies": {
-    "@peaceroad/markdown-it-figure-with-p-caption": "^0.20.0",
-    "markdown-it": "^15.0.1",
+    "@peaceroad/markdown-it-figure-with-p-caption": "^0.24.0",
+    "markdown-it": "^15.1.0",
     "markdown-it-front-matter": "^0.2.4"
   }
 }

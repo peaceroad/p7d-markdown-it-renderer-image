@@ -41,8 +41,8 @@ const defaultNodeOptions = Object.freeze({
   ...defaultSharedOptions,
   mdPath: '', // markdown file path for local sizing
   disableRemoteSize: false, // skip remote sizing
-  remoteTimeout: 5000, // sync fetch timeout (ms)
-  remoteMaxBytes: 16 * 1024 * 1024, // skip large remote images when content-length
+  remoteTimeout: 5000, // whole milliseconds, rounded up (0 disables)
+  remoteMaxBytes: 16 * 1024 * 1024, // skip parsing oversized responses (0 disables)
   cacheMax: 64, // per-render image data cache size
 })
 

@@ -10,7 +10,8 @@
    - Apply `outputUrlMode` to final URL.
    - Set final `src`/`alt`/`title`. Normalize a title resize hint once and reuse it for sizing and metadata. Emit effective resize metadata in `resizeDataAttr` (default `data-img-resize`); emit `${resizeDataAttr}-origin` only for `imagescale`-derived values. Title is removed only when `autoHideResizeTitle` + `resize` + resize-pattern match. Emit `data-img-scale-suffix` when filename scale suffix metadata is available. Optional `decoding`/`loading` and suffix metadata are independent of the sizing extension allowlist.
    - If extension allowed: resolve path (remote vs local via mdPath, which can be a file path or a directory), warn once when mdPath missing, skip remote if `disableRemoteSize`. Runtime `env.mdPath` resolution and per-render sizing state are lazy and are not created for unsupported extensions or skipped remote/external sources.
-   - Load raster dimensions synchronously via `image-dimensions` (local) or `sync-fetch` + `image-dimensions` (remote), with a bounded dedicated root-tag parser for `.svg`. Parse the first 64 KiB before retrying with more data; local and SVG header reads are capped at 512 KiB. Protocol-relative remote URLs try `https:` first and `http:` second for measurement only. Respect `remoteMaxBytes` when content-length is present and before parsing downloaded buffers. Validate positive integer dimensions before use. Per-render cache; global sets de-duplicate errors/warnings. `cacheMax` 0 disables cache.
+   - Load raster dimensions synchronously via `image-dimensions` (local) or `sync-fetch` + `image-dimensions` (remote), with a bounded dedicated root-tag parser for `.svg`. Parse the first 64 KiB before retrying with more data. Local and SVG header reads are capped at 512 KiB. Check `remoteMaxBytes` against both the reported length and the downloaded buffer before parsing. Validate positive integer dimensions before use.
+   - Cache intrinsic dimensions and failed loads (`null`) per render. Apply each token's resize policy separately, even on cache hits. `cacheMax: 0` disables caching. Global sets de-duplicate warnings and errors.
    - Apply `setImgSize` (scaleSuffix, resize via title, `imagescale`, optional `conditionalResize`, noUpscale always on) and set width/height.
 4. Frontmatter resolution and base URL are cached per render to avoid recompute.
 5. Repeated `.use(...)` calls on the same `md` instance are ignored after the first install to avoid duplicate core-rule execution; use a new `md` instance for different static options.
@@ -21,22 +22,20 @@
    - `runInPreview({ root, markdownCont, observe, ... })` is a high-level helper for preview usage (create context + apply + optional observer).
    - Default export is a no-op shim returning `Promise.resolve()`; `suppressNoopWarning` silences the browser warning.
 2. `createContext(markdownCont, options, root)` parses options and YAML frontmatter (legacy flat keys plus dotted keys and simple nested object forms) and optionally reads `meta[name="markdown-frontmatter"]` when `readMeta: true` (merging `_extensionSettings.rendererImage` unless disabled). Contexts keep only render-effective data; module-fixed helpers/constants are used directly, and observer-only attribute sets are allocated lazily by `startObserver`.
+   - Explicit options take precedence over type-checked `rendererImage` settings, then page defaults. On `file:` pages, omitted `suppressErrors` and `enableSizeProbe` default to `'local'` and `false`. Wrongly typed JSON values must preserve these defaults. Pass `readMeta` and callbacks directly.
 3. `applyImageTransforms(root, contextOrOptions)`:
    - `root` accepts a document/container, a single `<img>`, or an iterable of `<img>` elements, including detached nodes for direct transforms.
    - Applies path rewriting when `resolveSrc: true`, using image base (`images.dirUrl` or absolute `urlimage` > `urlimagebase` + url path > `url`, with `urlImageBase` option as fallback). Non-absolute `images.dirUrl` / `urlimage` values are ignored with a warning.
    - `lmd` handling: keep existing URL schemes; if `lmd` is an absolute local path, convert to `file:///` with URL-encoded segments and a trailing slash; relative `lmd` stays relative.
    - `previewMode`: `output` | `markdown` | `local`. When not `output`, store final URL in `previewOutputSrcAttr` and cache original `src` in `data-img-src-raw`; when `setDomSrc: true`, reused `<img>` nodes retain helper-owned raw/display state across mode changes while accepting external `src` edits as the new raw value.
-   - `setDomSrc: false` keeps `img.src` untouched while still running size probes.
-   - `enableSizeProbe: false` skips size probing entirely (no network or image load).
+   - `setDomSrc: false` leaves `img.src` untouched but still permits probes. `enableSizeProbe: false` skips the separate probe but still permits display URL changes that can trigger browser loads. For metadata-only transforms, set both to `false`.
    - `keepPreviousDimensionsDuringResizeEdit: true` keeps existing width/height while title is in a `pending` resize state (`src` unchanged + size attrs present).
-   - `loadSrcStrategy` chooses the probe source (`output` | `raw` | `display`).
-   - `loadSrcPrefixMap` rewrites probe URLs by prefix (JSON-friendly).
-   - `loadSrcResolver` / `loadSrcMap` can override the measurement source (`loadSrc`) for size calculation.
+   - `loadSrcStrategy: 'output'` probes the resolved local `lmd` URL when available, otherwise the output URL. `'raw'` and `'display'` select the original and display URLs. Apply the longest matching `loadSrcPrefixMap` prefix, then call `loadSrcResolver` if present. Only in its absence, check `loadSrcMap` by raw then final URL.
    - Optional probe cache across apply runs: `probeCacheMaxEntries` (bounded cache size), `probeCacheTtlMs` (success TTL), `probeNegativeCacheTtlMs` (failed/timeout TTL). A result kind is stored only when its TTL is greater than zero. Success cache is keyed by effective `loadSrc`; failed/timeout cache and in-flight probe requests are keyed by `loadSrc` plus current `sizeProbeTimeoutMs`.
    - Returns a summary object `{ total, processed, pending, sized, failed, timeout, skipped }` and optionally calls `onImageProcessed(img, info)` per image.
    - `onResizeHintEditingStateChange(img, info)` is called on resize-hint state transitions only (`previousState` is `null` on first emit).
-   - Author-provided `loading` / `decoding` attributes remain author-owned even when present with an empty value. Auto-hidden resize state remains active across repeated transforms when `resizeDataAttr` is disabled.
-   - Uses `awaitSizeProbes` and `sizeProbeTimeoutMs` to control async sizing.
+   - Author-provided `loading` / `decoding` attributes remain author-owned even when present with an empty value. Auto-hidden resize state remains active across repeated transforms when `resizeDataAttr` is disabled. A helper-written `imagescale` value must follow changes to the current frontmatter without becoming a title hint.
+   - Uses `awaitSizeProbes` and `sizeProbeTimeoutMs` to control async sizing. Only the latest transform per `<img>` may commit a probe result. Discard superseded results as `skipped` without updating dimensions, resize state or `onImageProcessed`. Keep in-flight loads available to other images.
 4. `applyImageTransformsToString(html, contextOrOptions)` uses `DOMParser` to transform an HTML string and returns the updated HTML.
 5. `startObserver(root, contextOrOptions)` runs a MutationObserver and re-applies transforms; returns `{ disconnect }`.
    - `observeAttributeFilter` customizes which image attributes are observed (default `src/title/alt`).
@@ -69,15 +68,19 @@
 - Convert unitless values plus `px`, `in`, `cm`, `mm`, `Q`, `pt`, and `pc` to CSS pixels, then validate rounded positive safe integers. Unsupported/invalid lengths and SVG without a usable `viewBox` produce no dimensions.
 
 ## Testing
-- `npm test` for Node-side plugin + YAML frontmatter tests.
-- `npm run test:script` for browser-side DOM handling tests (includes resize metadata/origin and title removal coverage).
+- Run `npm test` for Node rendering, YAML frontmatter and image dimensions. Use the loopback server in `test/test.js` for remote size assertions, including responses without `content-length`.
+- If an `image-dimensions` upgrade breaks a synthetic header in `test/test-image-dimensions.js`, compare with an encoded image before changing the expected dimensions. For WebP, check little-endian RIFF size (`byteLength - 8`) and VP8X payload size (`10`).
+- Run `npm run test:script` separately. It uses DOM and image mocks in Node. Verify browser loading and layout in the target preview when those behaviors matter.
 - markdown-it 15 coverage includes formatted/code/entity alt text, escaped reference-image alt text and label metadata, built-in presets, both figure-plugin installation orders, and frontmatter-adjacent renderer whitespace.
 
 ## Change checklist
 - Options/API changes: update `script/default-options.js`, Node options, DOM `createContext` / `_extensionSettings.rendererImage` ingestion, README, AGENTS.md, and direct + meta-derived tests together. Removed options should fail fast at every public ingress path.
 - URL/frontmatter changes: test dotted, nested, and legacy aliases; invalid relative `images.dirUrl` / `urlimage`; `lid`; `lmd`; query/hash preservation; protocol-relative URLs; file URLs; non-ASCII names; and encoded `%2F` / `%5C` paths.
+  - In both runtimes, distinguish `./images/` from `../images/`. With the default extension list, probe `a.jpg?src=b.bmp` and skip `a.bmp?src=b.jpg` and `a.bmp#b.jpg`.
 - Sizing changes: test local files, disabled remote sizing, protocol-relative remote fallback, `remoteMaxBytes`, SVG explicit dimensions/units/`viewBox`/delayed root/malformed or entity-based input, bounded reads for a large SVG with an early root tag, `scaleSuffix`, title `resize`, `imagescale`, `conditionalResize`, and no-upscale clamping.
 - DOM observer/probe changes: test `readMeta` filter refresh, prebuilt contexts, `observeDebounceMs`, MutationObserver absence, `setDomSrc: false`, `previewMode` variants, probe cache TTLs, and `keepPreviousDimensionsDuringResizeEdit`.
+  - Reuse one `<img>` across `imagescale` changes (`50%` → `25%` → unset). Check dimensions, value and origin at each step. Separately repeat an auto-hidden title transform three times with `resizeDataAttr: ''`.
+  - Complete overlapping probes in reverse order. Mix raw options and prebuilt contexts, change `src` or `title` before the next observer batch, and skip sizing on a later pass. Confirm only the latest request updates each image and a sibling still receives its shared load.
 - Metadata changes: keep `data-img-resize`, `${resizeDataAttr}-origin`, `data-img-scale-suffix`, `data-img-src-raw`, and `previewOutputSrcAttr` semantics synchronized between Node, DOM, README, and tests.
 - Generated preview bundle: when files under `script/` change, run `node example/build-preview-bundle.mjs` and include the regenerated `example/preview-bundle.js` if the example bundle is meant to stay current.
 - markdown-it development dependency changes: review the upstream migration notes for removed deep imports and browser artifact moves, then smoke-test the example's browser bundle path in addition to the Node plugin stack.
@@ -88,10 +91,8 @@
 - Remote sizing in `index.js` uses synchronous fetch; if enabled in an extension host, it can block UI. Prefer `disableRemoteSize: true` in VS Code.
 - Treat any future default change for remote sizing as breaking unless corpus-wide output/performance diffs prove otherwise; for untrusted markdown and extension hosts, document `disableRemoteSize: true` as the safe preset.
 - Protocol-relative remote sizing now falls back from `https:` to `http:` for measurement, but the emitted `src` is left unchanged.
-- `remoteMaxBytes` can prevent decoding oversized downloaded buffers, but large remote downloads can still occur when content-length is absent.
+- `sync-fetch` buffers the response before returning it, so `remoteMaxBytes` limits parsing after download. Round positive `remoteTimeout` values up to integer milliseconds and preserve zero to disable the timeout.
 - `outputUrlMode: path-only` assumes same-origin and will drop the domain.
 - `previewMode: 'markdown'` keeps the markdown `src` for display; in VS Code Webview, relative paths may not resolve, so use `previewMode: 'output'` there.
-- On `file://` pages, the DOM script auto-sets `suppressErrors: 'local'` and disables `enableSizeProbe` unless explicitly overridden to reduce noisy local load errors.
-- VS Code preview + DOM observer/probe can show timing-sensitive layout issues after live `resize:` title edits (e.g., width constrained but height appears too large). Treat this as an interaction issue (Webview layout timing + observer/probe flow), not a confirmed single-side bug.
-- Current extension-side workaround (kept enabled): use `onImageProcessed` to enforce responsive style when unset (`img.style.height = "auto"`, `img.style.maxWidth = "100%"`) while keeping `enableSizeProbe: true`.
-- If the issue recurs, collect: `observeDebounceMs` A/B (`0` vs `250`), `onImageProcessed` logs (`width`, `height`, `data-img-resize`, `style.height`), and a minimal reproducible sample.
+- For VS Code resize issues, check the helper bundled in the extension's `markdown.previewScripts`. Rebuilding `example/preview-bundle.js` only updates this repository's example. If the host hides resize titles, its observer should include the configured `resizeDataAttr` as well as `src` and `title`.
+- Replay `50%` → `25%` → `75%` → `40%` on one image and include an incomplete `resize:` edit. Compare the last `onImageProcessed` dimensions, resize metadata, DOM attributes and displayed size after the preview settles. Check extension timers that restore previous dimensions and CSS (`height: auto`, `max-width: 100%`) separately.

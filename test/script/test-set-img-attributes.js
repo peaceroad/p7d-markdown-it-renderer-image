@@ -1846,25 +1846,19 @@ await runTest(54.5, 'timeout changes bypass stale negative cache', async () => {
 
   try {
     const mod = await loadDomModule()
-    const timeoutContext = await mod.createContext('', {
+    const withTimeout = (sizeProbeTimeoutMs) => mod.createContext('', {
       suppressErrors: 'all',
       probeCacheMaxEntries: 8,
       probeNegativeCacheTtlMs: 3000,
-      sizeProbeTimeoutMs: 5,
+      sizeProbeTimeoutMs,
     }, root)
-    const relaxedContext = await mod.createContext('', {
-      suppressErrors: 'all',
-      probeCacheMaxEntries: 8,
-      probeNegativeCacheTtlMs: 3000,
-      sizeProbeTimeoutMs: 80,
-    }, root)
-
-    const summary1 = await mod.applyImageTransforms(root, timeoutContext)
-    const summary2 = await mod.applyImageTransforms(root, relaxedContext)
-
-    assert.strictEqual(summary1.timeout, 1)
-    assert.strictEqual(summary2.sized, 1)
-    assert.strictEqual(loadCount, 2)
+    for (const [short, relaxed] of [[5, 80], [0.5, 0]]) {
+      const summary1 = await mod.applyImageTransforms(root, await withTimeout(short))
+      const summary2 = await mod.applyImageTransforms(root, await withTimeout(relaxed))
+      assert.strictEqual(summary1.timeout, 1)
+      assert.strictEqual(summary2.sized, 1)
+    }
+    assert.strictEqual(loadCount, 4)
   } finally {
     global.Image = originalImage
   }
@@ -2814,17 +2808,33 @@ await runTest(71.5, 'auto-hidden resize remains active without resizeDataAttr', 
     resizeDataAttr: '',
   }
 
-  await testSetImageAttributes(images, options)
-  assert.strictEqual(images[0].getAttribute('title'), '')
-  assert.strictEqual(images[0].getAttribute('data-img-resize'), '')
-  assert.strictEqual(images[0].getAttribute('width'), '400')
-  assert.strictEqual(images[0].getAttribute('height'), '300')
+  for (let pass = 0; pass < 3; pass++) {
+    await testSetImageAttributes(images, options)
+    assert.strictEqual(images[0].getAttribute('title'), '')
+    assert.strictEqual(images[0].getAttribute('data-img-resize'), '')
+    assert.strictEqual(images[0].getAttribute('width'), '400')
+    assert.strictEqual(images[0].getAttribute('height'), '300')
+  }
+  await testSetImageAttributes(images, { ...options, autoHideResizeTitle: false })
+  assert.strictEqual(images[0].getAttribute('title'), 'resize:50%')
+})
 
-  await testSetImageAttributes(images, options)
-  assert.strictEqual(images[0].getAttribute('title'), '')
-  assert.strictEqual(images[0].getAttribute('data-img-resize'), '')
-  assert.strictEqual(images[0].getAttribute('width'), '400')
-  assert.strictEqual(images[0].getAttribute('height'), '300')
+await runTest(71.6, 'auto-hidden title keeps precedence over imagescale across transforms', async () => {
+  const img = new MockElement('img', { src: 'cat.jpg', title: 'resize:50%' })
+  const options = { resize: true, autoHideResizeTitle: true }
+  const markdown = '---\nimagescale: 30%\n---'
+  for (let pass = 0; pass < 3; pass++) {
+    await testSetImageAttributes([img], options, markdown)
+    assert.strictEqual(img.getAttribute('width'), '400')
+    assert.strictEqual(img.getAttribute('height'), '300')
+    assert.strictEqual(img.getAttribute('data-img-resize'), '50%')
+    assert.strictEqual(img.attributes.has('data-img-resize-origin'), false)
+  }
+  img.setAttribute('title', 'New caption')
+  await testSetImageAttributes([img], options, markdown)
+  assert.strictEqual(img.getAttribute('title'), 'New caption')
+  assert.strictEqual(img.getAttribute('width'), '240')
+  assert.strictEqual(img.getAttribute('data-img-resize-origin'), 'imagescale')
 })
 
 // Test 72: readMeta resolves ownerDocument for iterable roots
@@ -2925,5 +2935,166 @@ await runTest(75, 'Meta settings apply custom extension and output attribute opt
   assert.strictEqual(images[0].getAttribute('height'), '')
   assert.strictEqual(summary.skipped, 1)
 })
+
+await runTest(76, 'only the path extension enables size probes', async () => {
+  const images = ['a.bmp?src=b.jpg', 'a.bmp#b.jpg', 'a.jpg?src=b.bmp'].map(src => new MockElement('img', { src }))
+  const probes = []
+  const { summary } = await testSetImageAttributes(images, {}, null, null, src => probes.push(src), true)
+  assert.strictEqual(summary.skipped, 2)
+  assert.deepStrictEqual(probes, ['a.jpg?src=b.bmp'])
+})
+
+await runTest(77, 'a reused image follows updated or removed imagescale immediately', async () => {
+  const img = new MockElement('img', { src: 'cat.jpg' })
+  const settings = { resize: true, resizeDataAttr: 'data-size', conditionalResize: { targetWidth: 300 } }
+  const imported = new MockElement('img', { src: 'cat.jpg', 'data-size': '40%', 'data-size-origin': 'imagescale' })
+  await testSetImageAttributes([imported], settings)
+  assert.strictEqual(imported.getAttribute('width'), '320')
+  assert.strictEqual(imported.getAttribute('data-size-origin'), 'imagescale')
+  for (const [scale, width] of [['50%', '400'], ['25%', '200'], [null, '300']]) {
+    const meta = JSON.stringify({ imagescale: scale, _extensionSettings: { rendererImage: settings } })
+    await testSetImageAttributes([img], { readMeta: true }, null, meta)
+    assert.strictEqual(img.getAttribute('width'), width)
+    assert.strictEqual(img.getAttribute('data-size'), scale || '')
+    assert.strictEqual(img.getAttribute('data-size-origin'), scale ? 'imagescale' : '')
+  }
+  img.setAttribute('data-size', '10%')
+  await testSetImageAttributes([img], settings, '---\nimagescale: 25%\n---')
+  assert.strictEqual(img.getAttribute('width'), '80')
+  assert.strictEqual(img.getAttribute('data-size'), '10%')
+  assert.strictEqual(img.attributes.has('data-size-origin'), false)
+})
+
+await runTest(78, 'file page defaults survive invalid meta and yield to explicit options', async () => {
+  const { createContext } = await loadDomModule()
+  const original = global.location
+  const makeContext = (settings, direct = {}) => {
+    const content = JSON.stringify({ _extensionSettings: { rendererImage: settings } })
+    const root = createMockDocument([], new MockElement('meta', { content }))
+    return createContext('', { readMeta: true, ...direct }, root)
+  }
+  try {
+    global.location = { protocol: 'file:' }
+    const invalid = await makeContext({ enableSizeProbe: 'false', suppressErrors: 1 })
+    assert.strictEqual(invalid.opt.enableSizeProbe, false)
+    assert.strictEqual(invalid.opt.suppressErrors, 'local')
+    const settings = { enableSizeProbe: true, suppressErrors: 'none' }
+    const fromMeta = await makeContext(settings)
+    assert.strictEqual(fromMeta.opt.enableSizeProbe, true)
+    assert.strictEqual(fromMeta.opt.suppressErrors, 'none')
+    const explicit = await makeContext(settings, { enableSizeProbe: false, suppressErrors: 'all' })
+    assert.strictEqual(explicit.opt.enableSizeProbe, false)
+    assert.strictEqual(explicit.opt.suppressErrors, 'all')
+  } finally {
+    if (original === undefined) delete global.location
+    else global.location = original
+  }
+})
+
+await runTest(79, 'removed options fail before browser fallbacks and with a supplied context', async () => {
+  const mod = await loadDomModule()
+  const root = createMockDocument([])
+  const context = await mod.createContext()
+  const removed = { noUpscale: false }
+  await assert.rejects(mod.startObserver(root, removed), /noUpscale option was removed/)
+  await assert.rejects(mod.applyImageTransformsToString('', removed), /noUpscale option was removed/)
+  await assert.rejects(mod.runInPreview({ root, context, ...removed }), /noUpscale option was removed/)
+})
+
+// Complete probes explicitly so overlapping transforms run in a deterministic order.
+const withPendingProbes = async (test) => {
+  const originalImage = global.Image
+  const probes = []
+  global.Image = class extends MockElement {
+    constructor() {
+      super('img')
+      this.complete = false
+      probes.push(this)
+    }
+  }
+  try {
+    await test(probes, await loadDomModule())
+  } finally {
+    global.Image = originalImage
+  }
+}
+
+await runTest(80, 'only the latest resize applies when probes finish in reverse order', () =>
+  withPendingProbes(async (probes, { createContext, applyImageTransforms }) => {
+    const img = new MockElement('img', { src: 'cat.jpg' })
+    const widths = []
+    const options = { resize: true, onImageProcessed: (_, info) => widths.push(info.width) }
+    const context = await createContext('', options)
+    const jobs = [50, 25, 75, 40].map(percent => {
+      img.setAttribute('title', `resize:${percent}%`)
+      // A prebuilt context must not overtake the earlier calls with raw options.
+      return applyImageTransforms(img, percent === 40 ? context : options)
+    })
+    assert.strictEqual(probes.length, 4)
+    for (let i = probes.length - 1; i >= 0; i--) {
+      probes[i].onload()
+      const summary = await jobs[i]
+      assert.strictEqual(img.getAttribute('data-img-resize'), '40%')
+      assert.strictEqual(img.getAttribute('width'), '320')
+      assert.strictEqual(img.getAttribute('height'), '240')
+      assert.deepStrictEqual(widths, [320])
+      assert.strictEqual(summary.pending, 0)
+      assert.strictEqual(summary[i === 3 ? 'sized' : 'skipped'], 1)
+    }
+  }))
+
+await runTest(81, 'changing src supersedes only that image in a shared background probe', () =>
+  withPendingProbes(async (probes, { applyImageTransforms }) => {
+    const img = new MockElement('img', { src: 'old.jpg' })
+    const sibling = new MockElement('img', { src: 'old.jpg' })
+    const events = []
+    const options = { onImageProcessed: (el, info) => events.push([el.src, info.finalSrc]) }
+    const first = await applyImageTransforms([img, sibling], { ...options, awaitSizeProbes: false })
+    assert.strictEqual(first.pending, 2)
+    assert.strictEqual(probes.length, 1)
+    img.setAttribute('src', 'new.jpg')
+    await applyImageTransforms(img, { ...options, awaitSizeProbes: false })
+    probes[1].naturalWidth = 200
+    probes[1].naturalHeight = 100
+    probes[1].onload()
+    probes[0].onload()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.strictEqual(img.getAttribute('width'), '200')
+    assert.strictEqual(img.getAttribute('height'), '100')
+    assert.strictEqual(sibling.getAttribute('width'), '800')
+    assert.deepStrictEqual(events, [['new.jpg', 'new.jpg'], ['old.jpg', 'old.jpg']])
+  }))
+
+await runTest(82, 'skipping sizing or disabling transforms invalidates pending work', () =>
+  withPendingProbes(async (probes, { createContext, applyImageTransforms }) => {
+    const img = new MockElement('img', { src: 'cat.jpg', width: '120', height: '90' })
+    const disabled = new MockElement('img', { src: 'cat.jpg' })
+    const meta = new MockElement('meta', { content: '{"_extensionSettings":{"disableRendererImage":true}}' })
+    const root = createMockDocument([disabled], meta)
+    const events = []
+    const options = { onImageProcessed: (_, info) => events.push(info.status) }
+    const first = applyImageTransforms([img, disabled], await createContext('', options))
+    await applyImageTransforms(img, { ...options, enableSizeProbe: false })
+    await applyImageTransforms(root, { readMeta: true })
+    probes[0].onload()
+    assert.strictEqual((await first).skipped, 2)
+    assert.strictEqual(disabled.getAttribute('width'), '')
+    assert.strictEqual(img.getAttribute('width'), '120')
+    assert.strictEqual(img.getAttribute('height'), '90')
+    assert.deepStrictEqual(events, ['skipped'])
+  }))
+
+await runTest(83, 'edits to src or resize before the observer runs invalidate pending dimensions', () =>
+  withPendingProbes(async (probes, { applyImageTransforms }) => {
+    const a = new MockElement('img', { src: 'cat.jpg' })
+    const b = new MockElement('img', { src: 'cat.jpg', title: 'resize:50%' })
+    const first = applyImageTransforms([a, b], { resize: true })
+    a.setAttribute('src', 'other.jpg')
+    b.setAttribute('title', 'resize:25%')
+    probes[0].onload()
+    assert.strictEqual((await first).skipped, 2)
+    assert.strictEqual(a.getAttribute('width'), '')
+    assert.strictEqual(b.getAttribute('width'), '')
+  }))
 
 console.log('All tests passed')

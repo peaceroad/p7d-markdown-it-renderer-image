@@ -46,8 +46,8 @@ const defaultNodeOptions = Object.freeze({
   ...defaultSharedOptions,
   mdPath: '', // markdown file path for local sizing
   disableRemoteSize: false, // skip remote sizing
-  remoteTimeout: 5000, // sync fetch timeout (ms)
-  remoteMaxBytes: 16 * 1024 * 1024, // skip large remote images when content-length
+  remoteTimeout: 5000, // whole milliseconds, rounded up (0 disables)
+  remoteMaxBytes: 16 * 1024 * 1024, // skip parsing oversized responses (0 disables)
   cacheMax: 64, // per-render image data cache size
 })
 
@@ -73,43 +73,14 @@ const htmlFileReg = /\.(html|htm|xhtml)$/i
 const urlPathReg = /^([a-z][a-z0-9+.-]*:\/\/)(.*)/i
 const neverMatchReg = /a^/
 const allowedOutputUrlModes = Object.freeze(new Set(['absolute', 'protocol-relative', 'path-only']))
-const slashCharCode = 47
-const dotCharCode = 46
+// Only a leading "./", repeated/trailing slash or a dot segment needs a path rebuild.
+const pathNormalizationReg = /^\.(?:$|\/)|\/(?:$|\/|\.{1,2}(?:$|\/))/
 const lowerRCharCode = 114
 const upperRCharCode = 82
 const katakanaRiCharCode = 12522
 const yamlFrontmatterFenceLf = '---\n'
 const yamlFrontmatterFenceCrLf = '---\r\n'
 const windowsDriveSegmentReg = /^[A-Za-z]:$/
-
-const needsPathNormalization = (text) => {
-  const len = text.length
-  if (len === 0) return false
-  if (text === '.') return true
-  if (text === '/') return true
-  if (len >= 2 && text.charCodeAt(0) === dotCharCode && text.charCodeAt(1) === slashCharCode) return true
-  if (len > 1 && text.charCodeAt(len - 1) === slashCharCode) return true
-
-  for (let i = 0; i < len; i += 1) {
-    if (text.charCodeAt(i) !== slashCharCode) continue
-    const next = i + 1
-    if (next >= len) continue
-    const nextCode = text.charCodeAt(next)
-    if (nextCode === slashCharCode) return true
-    if (nextCode !== dotCharCode) continue
-
-    const afterDot = next + 1
-    if (afterDot >= len) return true // '/.'
-    const afterDotCode = text.charCodeAt(afterDot)
-    if (afterDotCode === slashCharCode) return true // '/./'
-    if (afterDotCode !== dotCharCode) continue
-
-    const afterDoubleDot = afterDot + 1
-    if (afterDoubleDot >= len) return true // '/..'
-    if (text.charCodeAt(afterDoubleDot) === slashCharCode) return true // '/../'
-  }
-  return false
-}
 
 const toText = (value) => {
   if (typeof value === 'string') return value
@@ -291,7 +262,6 @@ const hasSpecialScheme = (value) => specialSchemeReg.test(toText(value))
 const isAbsolutePath = (value) => {
   const text = toText(value)
   if (!text) return false
-  if (text.startsWith('//')) return true
   if (text.startsWith('/')) return true
   return windowsAbsolutePathReg.test(text)
 }
@@ -299,7 +269,6 @@ const toFileUrl = (value) => {
   const text = toText(value)
   if (!text) return ''
   const normalized = text.replace(/\\/g, '/')
-  if (!normalized) return ''
   if (normalized.startsWith('//')) {
     const without = normalized.replace(/^\/+/, '')
     if (!without) return 'file:///'
@@ -334,23 +303,25 @@ const startsWithYamlFrontmatter = (value) => {
 }
 
 const normalizePathPart = (value, isAbsolute) => {
-  const segments = value.split('/')
-  const normalized = []
-
-  for (const segment of segments) {
+  const segments = []
+  let start = 0
+  while (start < value.length) {
+    const slash = value.indexOf('/', start)
+    const end = slash < 0 ? value.length : slash
+    const segment = value.slice(start, end)
+    start = end + 1
     if (!segment || segment === '.') continue
     if (segment === '..') {
-      if (normalized.length > 0 && normalized[normalized.length - 1] !== '..') {
-        normalized.pop()
-      } else if (!isAbsolute) {
-        normalized.push(segment)
+      if (segments.length && segments[segments.length - 1] !== '..') {
+        segments.pop()
+        continue
       }
-      continue
+      if (isAbsolute) continue
     }
-    normalized.push(segment)
+    segments.push(segment)
   }
 
-  const joined = normalized.join('/')
+  const joined = segments.join('/')
   return isAbsolute ? `/${joined}` : joined
 }
 
@@ -359,7 +330,7 @@ const normalizeAbsoluteUrlPath = (prefix, remainder, suffix) => {
   if (pathStart < 0) return prefix + remainder + suffix
   const authority = remainder.slice(0, pathStart)
   const pathPart = remainder.slice(pathStart)
-  if (!needsPathNormalization(pathPart)) return prefix + remainder + suffix
+  if (!pathNormalizationReg.test(pathPart)) return prefix + remainder + suffix
   return prefix + authority + normalizePathPart(pathPart, true) + suffix
 }
 
@@ -368,14 +339,14 @@ const normalizeRelativePath = (path) => {
   if (!text) return text
   const clean = stripQueryHash(text)
   const suffix = text.slice(clean.length)
-  const urlSchemeMatch = clean.match(urlPathReg)
+  const urlSchemeMatch = clean.includes('://') && clean.match(urlPathReg)
   if (urlSchemeMatch) {
     return normalizeAbsoluteUrlPath(urlSchemeMatch[1], urlSchemeMatch[2], suffix)
   }
   if (clean.startsWith('//')) {
     return normalizeAbsoluteUrlPath('//', clean.slice(2), suffix)
   }
-  if (!needsPathNormalization(clean)) return text
+  if (!pathNormalizationReg.test(clean)) return text
   return normalizePathPart(clean, clean.startsWith('/')) + suffix
 }
 
@@ -538,11 +509,9 @@ const parseImageScale = (value) => {
   if (!Number.isFinite(numericValue) || numericValue <= 0) return null
   return Math.min(numericValue, 1)
 }
-const normalizeConditionalResizeNumber = (value, allowZero = false) => {
+const normalizeConditionalResizeMinimum = (value) => {
   const numeric = Number(value)
-  if (!Number.isFinite(numeric)) return 0
-  if (allowZero) return numeric >= 0 ? numeric : 0
-  return numeric > 0 ? numeric : 0
+  return Number.isFinite(numeric) && numeric >= 0 ? numeric : 0
 }
 const normalizeConditionalResizeTarget = (value) => {
   const numeric = Math.round(Number(value))
@@ -562,8 +531,8 @@ const normalizeConditionalResize = (value, onWarning = null) => {
     if (warn) warn(`Ignoring conditionalResize because orientation must be "portrait" or "landscape".`)
     return null
   }
-  const minWidth = normalizeConditionalResizeNumber(value.minWidth, true)
-  const minHeight = normalizeConditionalResizeNumber(value.minHeight, true)
+  const minWidth = normalizeConditionalResizeMinimum(value.minWidth)
+  const minHeight = normalizeConditionalResizeMinimum(value.minHeight)
   const targetWidth = normalizeConditionalResizeTarget(value.targetWidth)
   const targetHeight = normalizeConditionalResizeTarget(value.targetHeight)
   if ((targetWidth > 0) === (targetHeight > 0)) {
@@ -650,14 +619,10 @@ const setImgSize = (
       h = Math.round(h * resizeInfo.value / w)
       w = Math.round(resizeInfo.value)
     }
-  }
-  const hasExplicitResize = !!resizeInfo
-  const hasExplicitImageScale = !hasExplicitResize && Number.isFinite(imageScale) && imageScale > 0
-  if (hasExplicitImageScale) {
+  } else if (Number.isFinite(imageScale) && imageScale > 0) {
     w = Math.round(w * imageScale)
     h = Math.round(h * imageScale)
-  }
-  if (!hasExplicitResize && !hasExplicitImageScale && conditionalResize) {
+  } else if (conditionalResize) {
     const {
       orientation = '',
       minWidth = 0,
@@ -712,20 +677,12 @@ const getFrontmatter = (frontmatter, option = {}) => {
   const resolvedLmd = resolveFrontmatterAlias(frontmatter, 'local.markdownDir', localMarkdownDirFrontmatterAliases, option)
   const resolvedImageScale = resolveFrontmatterAlias(frontmatter, 'images.scale', imageScaleFrontmatterAliases, option)
 
-  let lid = toText(resolvedLid.value)
-  if (lid) lid = lid.replace(/\\/g, '/')
-  if (lid) {
-    if (!lid.endsWith('/')) lid += '/'
-    if (lid.startsWith('./')) lid = lid.slice(2)
-  }
-  const url = ensureTrailingSlash(toText(resolvedUrl.value))
-  const urlimage = ensureTrailingSlash(toText(resolvedUrlImage.value))
-  const urlimagebase = ensureTrailingSlash(toText(resolvedUrlImageBase.value))
-  let lmd = toText(resolvedLmd.value)
-  if (lmd) lmd = lmd.replace(/\\/g, '/')
-  if (lmd) {
-    if (!lmd.endsWith('/')) lmd += '/'
-  }
+  let lid = ensureTrailingSlash(toText(resolvedLid.value).replace(/\\/g, '/'))
+  if (lid.startsWith('./')) lid = lid.slice(2)
+  const url = ensureTrailingSlash(resolvedUrl.value)
+  const urlimage = ensureTrailingSlash(resolvedUrlImage.value)
+  const urlimagebase = ensureTrailingSlash(resolvedUrlImageBase.value)
+  const lmd = ensureTrailingSlash(toText(resolvedLmd.value).replace(/\\/g, '/'))
   const imageScale = parseImageScale(resolvedImageScale.value)
   const imageScaleResizeValue = Number.isFinite(imageScale) && imageScale > 0
     ? formatPercent(imageScale * 100)
@@ -792,24 +749,18 @@ const removeAttrIfPresent = (element, name) => {
   if (!hasAttr(element, name)) return
   element.removeAttribute(name)
 }
-const syncManagedAttr = (img, managedState, attrName, enabled, expectedValue, stateKey) => {
-  const currentValue = getAttr(img, attrName)
-  if (enabled) {
-    if (!hasAttr(img, attrName)) {
-      setAttrIfChanged(img, attrName, expectedValue)
-      managedState[stateKey] = true
-      return
-    }
-    if (managedState[stateKey] && currentValue !== expectedValue) {
-      managedState[stateKey] = false
-    }
+const syncManagedAttr = (img, managedState, attrName, enabled, expectedValue) => {
+  if (enabled && !hasAttr(img, attrName)) {
+    if (typeof img.setAttribute !== 'function') return
+    img.setAttribute(attrName, expectedValue)
+    managedState[attrName] = true
     return
   }
-  if (managedState[stateKey]) {
-    if (currentValue === expectedValue) {
-      removeAttrIfPresent(img, attrName)
-    }
-    managedState[stateKey] = false
+  if (!managedState[attrName]) return
+  if (getAttr(img, attrName) !== expectedValue) managedState[attrName] = false
+  else if (!enabled) {
+    removeAttrIfPresent(img, attrName)
+    managedState[attrName] = false
   }
 }
 const parseJsonSafe = (value) => {
@@ -819,21 +770,26 @@ const parseJsonSafe = (value) => {
     return null
   }
 }
-const failRemovedNoUpscaleOption = () => {
-  throw new Error('[renderer-image(dom)] noUpscale option was removed. Image sizes are always capped to intrinsic dimensions.')
+const hasOption = (source, key) => source && Object.prototype.hasOwnProperty.call(source, key)
+const rejectRemovedOptions = (option) => {
+  if (hasOption(option, 'noUpscale')) {
+    throw new Error('[renderer-image(dom)] noUpscale option was removed. Image sizes are always capped to intrinsic dimensions.')
+  }
 }
 const originalSrcAttr = 'data-img-src-raw'
 const defaultScaleSuffixDataAttr = 'data-img-scale-suffix'
-const defaultObservedImgAttributes = Object.freeze(['src', 'title', 'alt'])
+const defaultObservedImgAttributes = defaultDomOptions.observeAttributeFilter
+const defaultImgExtReg = buildImageExtensionRegExp(defaultDomOptions.checkImgExtensions)
 const emptyResizeHintInfo = Object.freeze({ state: 'empty', normalizedResizeValue: '' })
 const allowedPreviewModes = new Set(['output', 'markdown', 'local'])
 const allowedLoadSrcStrategies = new Set(['output', 'raw', 'display'])
 const probeCacheByOwner = new WeakMap()
+const pendingProbeByImage = new WeakMap()
 const resizeHintStateByImage = new WeakMap()
 const managedSupplementalAttrsByImage = new WeakMap()
 const autoHiddenResizeTitleByImage = new WeakMap()
-const managedOriginalSrcByImage = new WeakMap()
-const managedDisplaySrcByImage = new WeakMap()
+const managedImageScaleByImage = new WeakMap()
+const managedSrcByImage = new WeakMap()
 const createSummary = (total = 0) => ({
   total,
   processed: 0,
@@ -882,7 +838,7 @@ const applyPrefixMap = (value, entries) => {
   return text
 }
 const normalizeObserveAttributeFilter = (value) => {
-  if (!Array.isArray(value)) return [...defaultObservedImgAttributes]
+  if (value === defaultObservedImgAttributes || !Array.isArray(value)) return [...defaultObservedImgAttributes]
   const normalized = []
   const seen = new Set()
   for (const entry of value) {
@@ -895,14 +851,7 @@ const normalizeObserveAttributeFilter = (value) => {
   if (normalized.length === 0) return [...defaultObservedImgAttributes]
   return normalized
 }
-const normalizeNonNegativeNumber = (value, fallback = 0) => {
-  if (!Number.isFinite(value) || value < 0) return fallback
-  return value
-}
-const normalizeNonNegativeInt = (value, fallback = 0) => {
-  if (!Number.isFinite(value) || value < 0) return fallback
-  return Math.floor(value)
-}
+const normalizeNonNegativeNumber = (value) => Number.isFinite(value) && value >= 0 ? value : 0
 const hasTagName = (node, lowerName, upperName) => {
   const tag = node && node.tagName
   if (tag === lowerName || tag === upperName) return true
@@ -953,12 +902,7 @@ const resolveOwnerFromIterable = (value) => {
 }
 const resolveCacheOwner = (root) => {
   if (!root || (typeof root !== 'object' && typeof root !== 'function')) return null
-  const iterableOwner = resolveOwnerFromIterable(root)
-  if (iterableOwner) return iterableOwner
-  if (root.nodeType === 9) return root
-  if (root.ownerDocument && typeof root.ownerDocument === 'object') return root.ownerDocument
-  if (root.documentElement || root.body) return root
-  return root
+  return resolveOwnerFromIterable(root) || resolveOwnerFromItem(root) || root
 }
 const resolveMetaDocument = (root) => {
   const owner = resolveOwnerFromItem(root) || resolveOwnerFromIterable(root)
@@ -984,23 +928,9 @@ const createProbeCacheState = () => ({
   entries: new Map(),
   inFlight: new Map(),
 })
-const normalizeProbeTimeoutKeyPart = (value) => {
-  if (!Number.isFinite(value) || value <= 0) return '0'
-  return String(Math.floor(value))
-}
-const getProbeCacheKeys = (loadSrc, timeoutPart, includeSuccessKey, includeNegativeKey) => {
-  const normalizedSrc = String(loadSrc || '')
-  const keys = {
-    inFlightKey: `flight:${timeoutPart}:${normalizedSrc}`,
-  }
-  if (includeSuccessKey) keys.successKey = `success:${normalizedSrc}`
-  if (includeNegativeKey) keys.negativeKey = `negative:${timeoutPart}:${normalizedSrc}`
-  return keys
-}
-const getProbeCacheState = (context, root, images = null) => {
-  if (!context || !context.opt) return null
-  if (context.opt.probeCacheMaxEntries <= 0) {
-    if (!context.probeRuntimeState) context.probeRuntimeState = createProbeCacheState()
+const getProbeCacheState = (context, root, images, maxEntries) => {
+  if (maxEntries <= 0) {
+    if (!context.probeRuntimeState) context.probeRuntimeState = { inFlight: new Map() }
     return context.probeRuntimeState
   }
   let owner = context.probeCacheOwner
@@ -1020,39 +950,19 @@ const getProbeCacheState = (context, root, images = null) => {
   if (!context.probeCacheState) context.probeCacheState = createProbeCacheState()
   return context.probeCacheState
 }
-const readCachedProbeResult = (state, key, ttlConfig, now) => {
-  if (!key) return null
+const readCachedProbeResult = (state, key, ttlMs, now) => {
   const cached = state.entries.get(key)
   if (!cached) return null
-  const ttlMs = cached.kind === 'success'
-    ? ttlConfig.successTtlMs
-    : ttlConfig.negativeTtlMs
-  const createdAt = cached.createdAt
-  if (!Number.isFinite(createdAt) || !Number.isFinite(ttlMs) || ttlMs <= 0 || (createdAt + ttlMs) <= now) {
-    state.entries.delete(key)
-    return null
-  }
   state.entries.delete(key)
+  if (cached.createdAt + ttlMs <= now) return null
   state.entries.set(key, cached)
   return cached.result
 }
-const getCachedProbeResult = (state, keys, ttlConfig, now) => {
-  if (!state || !keys || !ttlConfig) return null
-  return readCachedProbeResult(state, keys.successKey, ttlConfig, now)
-    || readCachedProbeResult(state, keys.negativeKey, ttlConfig, now)
-}
-const setCachedProbeResult = (state, key, result, maxEntries, now) => {
-  if (!state || !key || maxEntries <= 0) return
+const setCachedProbeResult = (state, key, result, maxEntries) => {
   state.entries.delete(key)
-  state.entries.set(key, {
-    createdAt: now,
-    kind: result?.status === 'sized' ? 'success' : 'negative',
-    result,
-  })
+  state.entries.set(key, { createdAt: Date.now(), result })
   while (state.entries.size > maxEntries) {
-    const oldestKey = state.entries.keys().next().value
-    if (typeof oldestKey === 'undefined') break
-    state.entries.delete(oldestKey)
+    state.entries.delete(state.entries.keys().next().value)
   }
 }
 const rendererBooleanOptionKeys = Object.freeze([
@@ -1085,120 +995,76 @@ const rendererNumberOptionKeys = Object.freeze([
   'probeCacheTtlMs',
   'probeNegativeCacheTtlMs',
 ])
-const rendererFunctionOptionKeys = Object.freeze([
-  'loadSrcResolver',
-  'onImageProcessed',
-  'onResizeHintEditingStateChange',
-])
 const rendererObjectOptionKeys = Object.freeze([
   'loadSrcMap',
   'loadSrcPrefixMap',
   'conditionalResize',
 ])
-const rendererArrayOptionKeys = Object.freeze([
-  'observeAttributeFilter',
-])
-const isBooleanOption = (value) => typeof value === 'boolean'
-const isStringOption = (value) => typeof value === 'string'
-const isNumberOption = (value) => Number.isFinite(value)
-const isFunctionOption = (value) => typeof value === 'function'
-const isObjectOption = (value) => value && typeof value === 'object' && !Array.isArray(value)
-const isArrayOption = (value) => Array.isArray(value)
+// Meta settings come from JSON. Callbacks can only come from direct options.
 const rendererOptionSpecs = Object.freeze([
-  [rendererBooleanOptionKeys, isBooleanOption],
-  [rendererStringOptionKeys, isStringOption],
-  [rendererNumberOptionKeys, isNumberOption],
-  [rendererFunctionOptionKeys, isFunctionOption],
-  [rendererObjectOptionKeys, isObjectOption],
-  [rendererArrayOptionKeys, isArrayOption],
+  [rendererBooleanOptionKeys, (value) => typeof value === 'boolean'],
+  [rendererStringOptionKeys, (value) => typeof value === 'string'],
+  [rendererNumberOptionKeys, Number.isFinite],
+  [rendererObjectOptionKeys, (value) => value && typeof value === 'object' && !Array.isArray(value)],
+  [['observeAttributeFilter'], Array.isArray],
 ])
-const applyTypedRendererOptions = (targetOpt, rendererSettings, optionOverrides, keys, isValidValue) => {
-  for (const key of keys) {
-    if (optionOverrides.has(key)) continue
-    const value = rendererSettings[key]
-    if (isValidValue(value)) targetOpt[key] = value
-  }
-}
-const applyRendererOptions = (targetOpt, rendererSettings, optionOverrides) => {
+const applyRendererOptions = (targetOpt, rendererSettings, seedOption) => {
   if (!rendererSettings || typeof rendererSettings !== 'object') return
   for (const [keys, isValidValue] of rendererOptionSpecs) {
-    applyTypedRendererOptions(targetOpt, rendererSettings, optionOverrides, keys, isValidValue)
+    for (const key of keys) {
+      if (hasOption(seedOption, key)) continue
+      const value = rendererSettings[key]
+      if (isValidValue(value)) targetOpt[key] = value
+    }
   }
 }
 
-const createContext = async (markdownCont = '', option = {}, root = null) => {
-  const opt = { ...defaultDomOptions }
-  const safeOption = option && typeof option === 'object' ? { ...option } : null
-  if (safeOption && Object.prototype.hasOwnProperty.call(safeOption, 'noUpscale')) {
-    failRemovedNoUpscaleOption()
+const readMetaFrontmatter = (root) => {
+  const metaTag = resolveMetaDocument(root)?.querySelector('meta[name="markdown-frontmatter"]')
+  const content = metaTag?.getAttribute('content')
+  if (!content) return null
+  let parsed = parseJsonSafe(content)
+  if (!parsed && content.includes('&quot;')) {
+    parsed = parseJsonSafe(content.replace(/&quot;/g, '"'))
   }
-  const seedOption = safeOption || {}
-  if (safeOption) Object.assign(opt, safeOption)
-  const optionOverrides = new Set(safeOption ? Object.keys(safeOption) : [])
+  return parsed && typeof parsed === 'object' ? parsed : null
+}
 
-  const readMetaFrontmatter = () => {
-    if (!opt.readMeta) return null
-    const base = resolveMetaDocument(root)
-    if (!base || typeof base.querySelector !== 'function') return null
-    const metaTag = base.querySelector('meta[name="markdown-frontmatter"]')
-    if (!metaTag) return null
-    const content = metaTag.getAttribute('content')
-    if (!content) return null
-    let parsed = parseJsonSafe(content)
-    if (!parsed && content.includes('&quot;')) {
-      parsed = parseJsonSafe(content.replace(/&quot;/g, '"'))
-    }
-    return parsed && typeof parsed === 'object' ? parsed : null
-  }
+const buildContext = (markdownCont, option, root) => {
+  const seedOption = option && typeof option === 'object' ? { ...option } : {}
+  rejectRemovedOptions(seedOption)
+  const currentOpt = { ...defaultDomOptions, ...seedOption }
 
-  let frontmatter = {}
-  if (markdownCont) frontmatter = parseFrontmatter(markdownCont)
-
-  const meta = readMetaFrontmatter()
+  let frontmatter = markdownCont ? parseFrontmatter(markdownCont) : null
+  const meta = currentOpt.readMeta ? readMetaFrontmatter(root) : null
   let extensionSettings = null
   if (meta) {
-    if (meta._extensionSettings && typeof meta._extensionSettings === 'object') {
-      extensionSettings = meta._extensionSettings
-    }
     const { _extensionSettings, ...frontmatterFromMeta } = meta
-    if (Object.keys(frontmatterFromMeta).length > 0) {
-      frontmatter = { ...frontmatter, ...frontmatterFromMeta }
-    }
+    if (typeof _extensionSettings === 'object') extensionSettings = _extensionSettings
+    frontmatter = { ...frontmatter, ...frontmatterFromMeta }
   }
 
-  const currentOpt = opt
-  const suppressErrorsOverridden = optionOverrides.has('suppressErrors')
-    || (extensionSettings?.rendererImage
-      && Object.prototype.hasOwnProperty.call(extensionSettings.rendererImage, 'suppressErrors'))
-  const enableSizeProbeOverridden = optionOverrides.has('enableSizeProbe')
-    || (extensionSettings?.rendererImage
-      && Object.prototype.hasOwnProperty.call(extensionSettings.rendererImage, 'enableSizeProbe'))
+  const rendererSettings = extensionSettings?.rendererImage
   if (extensionSettings) {
-    if (extensionSettings.rendererImage
-        && Object.prototype.hasOwnProperty.call(extensionSettings.rendererImage, 'noUpscale')) {
-      failRemovedNoUpscaleOption()
-    }
+    rejectRemovedOptions(rendererSettings)
     if (extensionSettings.notSetImageElementAttributes || extensionSettings.disableRendererImage) {
       return { skip: true, opt: currentOpt, seedOption }
     }
-    if (extensionSettings.rendererImage) {
-      applyRendererOptions(currentOpt, extensionSettings.rendererImage, optionOverrides)
-    }
   }
+  const isFilePage = typeof location !== 'undefined' && location?.protocol === 'file:'
+  if (isFilePage) {
+    if (!hasOption(seedOption, 'suppressErrors')) currentOpt.suppressErrors = 'local'
+    if (!hasOption(seedOption, 'enableSizeProbe')) currentOpt.enableSizeProbe = false
+  }
+  if (rendererSettings) applyRendererOptions(currentOpt, rendererSettings, seedOption)
   if (!['none', 'all', 'local', 'remote'].includes(currentOpt.suppressErrors)) {
-    console.warn(`[renderer-image(dom)] Invalid suppressErrors value: ${currentOpt.suppressErrors}. Using 'none'.`)
-    currentOpt.suppressErrors = 'none'
+    const fallback = isFilePage ? 'local' : 'none'
+    console.warn(`[renderer-image(dom)] Invalid suppressErrors value: ${currentOpt.suppressErrors}. Using '${fallback}'.`)
+    currentOpt.suppressErrors = fallback
   }
   currentOpt.outputUrlMode = normalizeOutputUrlMode(currentOpt.outputUrlMode, (message) => {
     console.warn(`[renderer-image(dom)] ${message}`)
   })
-  const isFileProtocol = typeof location !== 'undefined' && location && location.protocol === 'file:'
-  if (!suppressErrorsOverridden && isFileProtocol && currentOpt.suppressErrors === 'none') {
-    currentOpt.suppressErrors = 'local'
-  }
-  if (isFileProtocol && !enableSizeProbeOverridden) {
-    currentOpt.enableSizeProbe = false
-  }
   if (!allowedPreviewModes.has(currentOpt.previewMode)) {
     console.warn(`[renderer-image(dom)] Invalid previewMode: ${currentOpt.previewMode}. Using 'output'.`)
     currentOpt.previewMode = 'output'
@@ -1208,23 +1074,21 @@ const createContext = async (markdownCont = '', option = {}, root = null) => {
     console.warn(`[renderer-image(dom)] Invalid loadSrcStrategy: ${currentOpt.loadSrcStrategy}. Using 'output'.`)
     currentOpt.loadSrcStrategy = 'output'
   }
-  if (!Number.isFinite(currentOpt.sizeProbeTimeoutMs) || currentOpt.sizeProbeTimeoutMs < 0) {
-    currentOpt.sizeProbeTimeoutMs = 0
-  }
-  currentOpt.observeDebounceMs = normalizeNonNegativeNumber(currentOpt.observeDebounceMs, 0)
-  currentOpt.probeCacheMaxEntries = normalizeNonNegativeInt(currentOpt.probeCacheMaxEntries, 0)
-  currentOpt.probeCacheTtlMs = normalizeNonNegativeNumber(currentOpt.probeCacheTtlMs, 0)
-  currentOpt.probeNegativeCacheTtlMs = normalizeNonNegativeNumber(currentOpt.probeNegativeCacheTtlMs, 0)
+  currentOpt.sizeProbeTimeoutMs = normalizeNonNegativeNumber(currentOpt.sizeProbeTimeoutMs)
+  currentOpt.observeDebounceMs = normalizeNonNegativeNumber(currentOpt.observeDebounceMs)
+  currentOpt.probeCacheMaxEntries = Math.floor(normalizeNonNegativeNumber(currentOpt.probeCacheMaxEntries))
+  currentOpt.probeCacheTtlMs = normalizeNonNegativeNumber(currentOpt.probeCacheTtlMs)
+  currentOpt.probeNegativeCacheTtlMs = normalizeNonNegativeNumber(currentOpt.probeNegativeCacheTtlMs)
   currentOpt.observeAttributeFilter = normalizeObserveAttributeFilter(currentOpt.observeAttributeFilter)
   if (typeof currentOpt.enableSizeProbe !== 'boolean') {
-    currentOpt.enableSizeProbe = true
+    currentOpt.enableSizeProbe = !isFilePage
   }
   const resolveSrcEnabled = currentOpt.resolveSrc
 
-  const resolvedFrontmatter = getFrontmatter(frontmatter, {
+  const resolvedFrontmatter = frontmatter && getFrontmatter(frontmatter, {
     onWarning: (message) => console.warn(`[renderer-image(dom)] ${message}`),
-  }) || {}
-  const { url, urlimage, urlimagebase, lid, lmd, imageScale, imageScaleResizeValue } = resolvedFrontmatter
+  })
+  const { url, urlimage, urlimagebase, lid, lmd, imageScale = null, imageScaleResizeValue = '' } = resolvedFrontmatter || {}
   const imageBase = resolveSrcEnabled
     ? resolveImageBase({
       url,
@@ -1233,18 +1097,13 @@ const createContext = async (markdownCont = '', option = {}, root = null) => {
     })
     : ''
   const lidPattern = resolveSrcEnabled && lid
-    ? new RegExp('^(?:\\.\\/)?' + escapeForRegExp(lid).replace(/\//g, '\\/'))
+    ? new RegExp('^(?:\\./)?' + escapeForRegExp(lid))
     : null
-  let adjustedLmd = ''
-  if (resolveSrcEnabled && lmd) {
-    adjustedLmd = String(lmd).replace(/\\/g, '/')
-    if (!isProtocolRelativeUrl(adjustedLmd) && !isFileUrl(adjustedLmd) && !hasUriScheme(adjustedLmd)) {
-      if (isAbsolutePath(adjustedLmd)) {
-        adjustedLmd = toFileUrl(adjustedLmd)
-      }
-    }
-    if (adjustedLmd && !adjustedLmd.endsWith('/')) adjustedLmd += '/'
-  }
+  // getFrontmatter already normalized separators and added the trailing slash.
+  const localDir = resolveSrcEnabled && lmd ? lmd : ''
+  const adjustedLmd = isAbsolutePath(localDir) && !isProtocolRelativeUrl(localDir)
+    ? toFileUrl(localDir)
+    : localDir
   const resizeDataAttr = typeof currentOpt.resizeDataAttr === 'string' && currentOpt.resizeDataAttr.trim()
     ? currentOpt.resizeDataAttr
     : ''
@@ -1255,7 +1114,9 @@ const createContext = async (markdownCont = '', option = {}, root = null) => {
   const outputSrcAttr = typeof currentOpt.previewOutputSrcAttr === 'string' && currentOpt.previewOutputSrcAttr.trim()
     ? currentOpt.previewOutputSrcAttr
     : ''
-  const imgExtReg = buildImageExtensionRegExp(currentOpt.checkImgExtensions)
+  const imgExtReg = currentOpt.checkImgExtensions === defaultDomOptions.checkImgExtensions
+    ? new RegExp(defaultImgExtReg)
+    : buildImageExtensionRegExp(currentOpt.checkImgExtensions)
   const loadSrcResolver = typeof currentOpt.loadSrcResolver === 'function' ? currentOpt.loadSrcResolver : null
   const loadSrcMap = currentOpt.loadSrcMap && typeof currentOpt.loadSrcMap === 'object'
     ? currentOpt.loadSrcMap
@@ -1284,12 +1145,20 @@ const createContext = async (markdownCont = '', option = {}, root = null) => {
   }
 }
 
+const createContext = async (markdownCont = '', option = {}, root = null) =>
+  buildContext(markdownCont, option, root)
+
 const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = '') => {
   if (!root) throw new Error('[renderer-image(dom)] root element is required')
+  // Start in call order even when callers mix raw options and prebuilt contexts.
   const context = contextOrOptions && contextOrOptions.opt
     ? contextOrOptions
-    : await createContext(markdownCont, contextOrOptions, root)
-  if (context.skip) return createSummary()
+    : buildContext(markdownCont, contextOrOptions, root)
+  const images = collectImages(root)
+  if (context.skip) {
+    for (const img of images) pendingProbeByImage.delete(img)
+    return createSummary()
+  }
 
   const {
     opt: currentOpt,
@@ -1309,7 +1178,6 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
     onImageProcessed,
   } = context
 
-  const images = collectImages(root)
   const summary = createSummary(images.length)
   if (images.length === 0) return summary
   const probeCacheMaxEntries = currentOpt.probeCacheMaxEntries
@@ -1331,34 +1199,19 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
   const keepPreviousDimensionsDuringResizeEdit = !!(resizeEnabled && currentOpt.keepPreviousDimensionsDuringResizeEdit)
   const enableSizeProbe = currentOpt.enableSizeProbe
   const awaitSizeProbes = currentOpt.awaitSizeProbes
-  const hasImageProcessedHook = !!onImageProcessed
   const onResizeHintEditingStateChange = typeof currentOpt.onResizeHintEditingStateChange === 'function'
     ? currentOpt.onResizeHintEditingStateChange
     : null
   const hasResizeHintEditingStateHook = !!(resizeEnabled && onResizeHintEditingStateChange)
-  const tracksResizeHintState = !!(resizeEnabled && (keepPreviousDimensionsDuringResizeEdit || hasResizeHintEditingStateHook))
-  const suppressLocalByMode = suppressErrorMode === 'local'
-  const suppressRemoteByMode = suppressErrorMode === 'remote'
+  const tracksResizeHintState = keepPreviousDimensionsDuringResizeEdit || hasResizeHintEditingStateHook
   const successProbeCacheEnabled = probeCacheMaxEntries > 0 && probeCacheTtlMs > 0
   const negativeProbeCacheEnabled = probeCacheMaxEntries > 0 && probeNegativeCacheTtlMs > 0
   const probeCacheEnabled = successProbeCacheEnabled || negativeProbeCacheEnabled
-  const probeTimeoutKeyPart = normalizeProbeTimeoutKeyPart(currentOpt.sizeProbeTimeoutMs)
-  const probeCacheTtlConfig = probeCacheEnabled
-    ? {
-      successTtlMs: probeCacheTtlMs,
-      negativeTtlMs: probeNegativeCacheTtlMs,
-    }
-    : null
+  const timeoutMs = currentOpt.sizeProbeTimeoutMs
   let probeCacheState = null
-  let inFlightProbeState = null
-  const ensureProbeCacheState = () => {
-    if (probeCacheState) return
-    probeCacheState = getProbeCacheState(context, root, images)
-    inFlightProbeState = probeCacheState.inFlight
-  }
 
   const emitImageProcessed = (img, status, width, height, loadSrc, finalSrc, displaySrc) => {
-    if (!hasImageProcessedHook) return
+    if (!onImageProcessed) return
     safeInvokeHook(onImageProcessed, img, {
       status,
       width,
@@ -1367,10 +1220,6 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       finalSrc,
       displaySrc,
     }, 'onImageProcessed', suppressAllErrors)
-  }
-  const emitResizeHintEditingStateChange = (img, info) => {
-    if (!hasResizeHintEditingStateHook) return
-    safeInvokeHook(onResizeHintEditingStateChange, img, info, 'onResizeHintEditingStateChange', suppressAllErrors)
   }
   const rememberResizeHintState = (img, state, sizeSrc) => {
     if (!tracksResizeHintState || !img) return
@@ -1381,40 +1230,12 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       height: readPositiveIntAttr(img, 'height'),
     })
   }
-  const applyProbeResultToImage = (img, imgName, scaleSuffixInfo, resizeValue, loadSrc, finalSrc, displaySrc, probeResult) => {
-    let status = probeResult?.status || 'failed'
-    let width = 0
-    let height = 0
-
-    if (status === 'sized') {
-      const naturalWidth = probeResult?.naturalWidth || 0
-      const naturalHeight = probeResult?.naturalHeight || 0
-      if (!naturalWidth || !naturalHeight) {
-        status = 'failed'
-      } else {
-        const sized = setImgSize(
-          imgName,
-          { width: naturalWidth, height: naturalHeight },
-          scaleSuffixEnabled,
-          resizeEnabled,
-          resizeValue,
-          imageScale,
-          conditionalResize,
-          scaleSuffixInfo,
-          resizeValue
-        )
-        width = sized.width
-        height = sized.height
-        setAttrIfChanged(img, 'width', width)
-        setAttrIfChanged(img, 'height', height)
-      }
+  const loadImageProbeResult = (loadSrc) => {
+    let suppressLoadErrors = suppressAllErrors
+    if (suppressErrorMode === 'local' || suppressErrorMode === 'remote') {
+      const isRemote = isProtocolRelativeUrl(loadSrc) || (hasUriScheme(loadSrc) && !isFileUrl(loadSrc))
+      suppressLoadErrors = suppressErrorMode === (isRemote ? 'remote' : 'local')
     }
-
-    emitImageProcessed(img, status, width, height, loadSrc, finalSrc, displaySrc)
-    return status
-  }
-  const loadImageProbeResult = (loadSrc, suppressLoadErrors) => {
-    const timeoutMs = currentOpt.sizeProbeTimeoutMs
     return new Promise((resolve) => {
       let settled = false
       let timeoutId = null
@@ -1431,11 +1252,12 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       }
       originalImage.onload = () => {
         if (settled) return
-        if (!originalImage.naturalWidth || !originalImage.naturalHeight) {
+        const { naturalWidth, naturalHeight } = originalImage
+        if (!naturalWidth || !naturalHeight) {
           done('failed')
           return
         }
-        done('sized', originalImage.naturalWidth, originalImage.naturalHeight)
+        done('sized', naturalWidth, naturalHeight)
       }
       originalImage.onerror = () => {
         if (settled) return
@@ -1445,7 +1267,7 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
         done('failed')
       }
 
-      if (timeoutMs && timeoutMs > 0) {
+      if (timeoutMs > 0) {
         timeoutId = setTimeout(() => {
           done('timeout')
         }, timeoutMs)
@@ -1462,120 +1284,67 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       }
     })
   }
-  const resolveProbeResult = (loadSrc, suppressLoadErrors) => {
+  const resolveProbeResult = (loadSrc) => {
     if (!loadSrc) return Promise.resolve(emptyProbeResult)
-    ensureProbeCacheState()
-    const cacheKeys = getProbeCacheKeys(
-      loadSrc,
-      probeTimeoutKeyPart,
-      successProbeCacheEnabled,
-      negativeProbeCacheEnabled
-    )
+    probeCacheState ??= getProbeCacheState(context, root, images, probeCacheMaxEntries)
+    // Only failures and in-flight loads depend on the timeout policy.
+    const successKey = successProbeCacheEnabled ? `success:${loadSrc}` : ''
+    let negativeKey = ''
     if (probeCacheEnabled) {
-      const cacheCheckAt = Date.now()
-      const cached = getCachedProbeResult(probeCacheState, cacheKeys, probeCacheTtlConfig, cacheCheckAt)
-      if (cached) return Promise.resolve(cached)
+      const now = Date.now()
+      if (successKey) {
+        const cached = readCachedProbeResult(probeCacheState, successKey, probeCacheTtlMs, now)
+        if (cached) return Promise.resolve(cached)
+      }
+      if (negativeProbeCacheEnabled) {
+        negativeKey = `negative:${timeoutMs}:${loadSrc}`
+        const cached = readCachedProbeResult(probeCacheState, negativeKey, probeNegativeCacheTtlMs, now)
+        if (cached) return Promise.resolve(cached)
+      }
     }
-    const inFlight = inFlightProbeState.get(cacheKeys.inFlightKey)
-    if (inFlight) return inFlight
+    const { inFlight } = probeCacheState
+    const flightKey = `${timeoutMs}:${loadSrc}`
+    const pending = inFlight.get(flightKey)
+    if (pending) return pending
 
-    const promise = loadImageProbeResult(loadSrc, suppressLoadErrors)
+    const promise = loadImageProbeResult(loadSrc)
       .then((result) => {
-        const shouldCacheResult = result.status === 'sized'
-          ? successProbeCacheEnabled
-          : negativeProbeCacheEnabled
-        if (shouldCacheResult) {
-          const cacheWriteAt = Date.now()
-          setCachedProbeResult(
-            probeCacheState,
-            result.status === 'sized' ? cacheKeys.successKey : cacheKeys.negativeKey,
-            result,
-            probeCacheMaxEntries,
-            cacheWriteAt
-          )
-        }
+        const key = result.status === 'sized' ? successKey : negativeKey
+        if (key) setCachedProbeResult(probeCacheState, key, result, probeCacheMaxEntries)
         return result
       })
       .finally(() => {
-        inFlightProbeState.delete(cacheKeys.inFlightKey)
+        inFlight.delete(flightKey)
       })
-    inFlightProbeState.set(cacheKeys.inFlightKey, promise)
+    inFlight.set(flightKey, promise)
     return promise
   }
-  const probeImage = (img, loadSrc, imgName, scaleSuffixInfo, resizeValue, finalSrc, displaySrc) => {
-    const isRemoteForError = isProtocolRelativeUrl(loadSrc)
-      || (hasUriScheme(loadSrc) && !isFileUrl(loadSrc))
-    const suppressLoadErrors = suppressAllErrors
-      || (isRemoteForError ? suppressRemoteByMode : suppressLocalByMode)
-
-    return resolveProbeResult(loadSrc, suppressLoadErrors)
-      .then((probeResult) => applyProbeResultToImage(
-        img,
-        imgName,
-        scaleSuffixInfo,
-        resizeValue,
-        loadSrc,
-        finalSrc,
-        displaySrc,
-        probeResult
-      ))
-  }
-  const markSkippedImage = (img, loadSrc, finalSrc, displaySrc) => {
-    summary.skipped += 1
-    emitImageProcessed(img, 'skipped', 0, 0, loadSrc, finalSrc, displaySrc)
-  }
-
-  const tasks = awaitSizeProbes ? [] : null
+  const tasks = enableSizeProbe && awaitSizeProbes ? [] : null
 
   for (const img of images) {
     if (!img) continue
     summary.processed += 1
 
     const currentSrcAttr = getAttr(img, 'src')
-    const hasManagedOriginalSrc = managedOriginalSrcByImage.has(img)
-    const hasStoredOriginalSrc = hasAttr(img, originalSrcAttr)
-    const hasManagedDisplaySrc = managedDisplaySrcByImage.has(img)
-    const storedOriginalSrc = hasManagedOriginalSrc
-      ? managedOriginalSrcByImage.get(img)
-      : (hasStoredOriginalSrc ? getAttr(img, originalSrcAttr) : '')
-    const managedDisplaySrc = hasManagedDisplaySrc ? managedDisplaySrcByImage.get(img) : ''
-    const useStored = hasManagedDisplaySrc
-      && (hasManagedOriginalSrc || hasStoredOriginalSrc)
-      && managedDisplaySrc === currentSrcAttr
-    const srcRaw = useStored ? storedOriginalSrc : currentSrcAttr
-    const srcBase = stripQueryHash(srcRaw)
-    const srcSuffix = srcRaw.slice(srcBase.length)
+    const managedSrc = managedSrcByImage.get(img)
+    const srcRaw = managedSrc?.displaySrc === currentSrcAttr ? managedSrc.srcRaw : currentSrcAttr
     const isLocalSrc = !isProtocolRelativeUrl(srcRaw)
       && !hasUriScheme(srcRaw)
 
-    let src = srcBase
-    let finalSrc = ''
-    let loadSrc = ''
+    let resolvedSrc = srcRaw
     let localDisplaySrc = ''
-
-    if (resolveSrcEnabled) {
-      if (isLocalSrc) {
-        if (lidPattern) src = src.replace(lidPattern, '')
-
-        const localNormalized = normalizeRelativePath(src)
-        if (adjustedLmd) {
-          localDisplaySrc = adjustedLmd + localNormalized + srcSuffix
-          loadSrc = localDisplaySrc
-        }
-
-        let nextSrc = localNormalized
-        if (imageBase && !localNormalized.startsWith('/')) {
-          nextSrc = `${imageBase}${nextSrc}`
-        }
-        src = normalizeRelativePath(nextSrc)
-      }
+    if (resolveSrcEnabled && isLocalSrc) {
+      const srcBase = stripQueryHash(srcRaw)
+      const srcSuffix = srcRaw.slice(srcBase.length)
+      const localPath = normalizeRelativePath(lidPattern ? srcBase.replace(lidPattern, '') : srcBase)
+      if (adjustedLmd) localDisplaySrc = adjustedLmd + localPath + srcSuffix
+      const outputPath = imageBase && !localPath.startsWith('/')
+        ? normalizeRelativePath(imageBase + localPath)
+        : localPath
+      resolvedSrc = outputPath + srcSuffix
     }
-    finalSrc = applyOutputUrlMode(src + srcSuffix, outputUrlMode)
-
-    if (!resolveSrcEnabled || !adjustedLmd || !isLocalSrc) {
-      loadSrc = finalSrc
-    }
-
+    const finalSrc = applyOutputUrlMode(resolvedSrc, outputUrlMode)
+    let loadSrc = localDisplaySrc || finalSrc
     let displaySrc = finalSrc
     if (previewMode === 'markdown' && isLocalSrc) {
       displaySrc = srcRaw
@@ -1625,8 +1394,12 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
 
     if (setDomSrc) {
       setAttrIfChanged(img, 'src', displaySrc)
-      managedOriginalSrcByImage.set(img, srcRaw)
-      managedDisplaySrcByImage.set(img, displaySrc)
+      // Only a rewritten display URL needs a separate copy of its raw source.
+      if (srcRaw === displaySrc) {
+        if (managedSrc) managedSrcByImage.delete(img)
+      } else if (!managedSrc || managedSrc.srcRaw !== srcRaw || managedSrc.displaySrc !== displaySrc) {
+        managedSrcByImage.set(img, { srcRaw, displaySrc })
+      }
     }
 
     const previousResizeHintStateInfo = tracksResizeHintState
@@ -1643,11 +1416,17 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       autoHiddenResizeTitle = null
     }
     const storedTitle = resizeDataAttr ? getAttr(img, resizeDataAttr) : ''
-    const storedResizeOrigin = resizeOriginDataAttr ? getAttr(img, resizeOriginDataAttr) : ''
     let storedResizeValue = ''
     if (storedTitle) {
       const normalizedStored = String(storedTitle).trim().replace('％', '%').toLowerCase()
       if (resizeValueReg.test(normalizedStored)) storedResizeValue = normalizedStored
+    }
+    // An earlier transform's scale is output, not a new title hint.
+    const storedFromScale = storedResizeValue && getAttr(img, resizeOriginDataAttr) === 'imagescale'
+    const previousScale = storedFromScale ? managedImageScaleByImage.get(img) : null
+    const managedScale = previousScale && previousScale.attr === resizeDataAttr && previousScale.value === storedResizeValue
+    if (storedFromScale && (imageScale || managedScale)) {
+      storedResizeValue = ''
     }
     if (!titleAttr && autoHiddenResizeTitle) {
       const restoreAllowed = !resizeEnabled || !autoHideResizeTitle
@@ -1660,13 +1439,10 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
         setAttrIfChanged(img, 'title', titleAttr)
       }
     }
-    const resizeHintInfo = resizeEnabled
+    const resizeHintInfo = resizeEnabled && titleAttr
       ? classifyResizeHint(titleAttr)
       : emptyResizeHintInfo
-    const resizeHintState = resizeHintInfo.state
-    const titleResizeValue = resizeEnabled && resizeHintState === 'valid'
-      ? resizeHintInfo.normalizedResizeValue
-      : ''
+    const { state: resizeHintState, normalizedResizeValue: titleResizeValue } = resizeHintInfo
     if (hasResizeHintEditingStateHook) {
       const previousState = previousResizeHintStateInfo ? previousResizeHintStateInfo.state : null
       if (previousState !== resizeHintState) {
@@ -1678,27 +1454,19 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
             height: previousResizeHintStateInfo.height,
           }
           : null
-        emitResizeHintEditingStateChange(img, {
+        safeInvokeHook(onResizeHintEditingStateChange, img, {
           state: resizeHintState,
           previousState,
           title: titleAttr,
-          normalizedResizeValue: resizeHintState === 'valid' ? resizeHintInfo.normalizedResizeValue : '',
+          normalizedResizeValue: titleResizeValue,
           previousSize,
-        })
+        }, 'onResizeHintEditingStateChange', suppressAllErrors)
       }
     }
-    const rememberedResizeValue = !titleAttr && autoHiddenResizeTitle
-      ? autoHiddenResizeTitle.resizeValue
-      : ''
-    const resizeValue = titleResizeValue || (!titleAttr ? (storedResizeValue || rememberedResizeValue) : '')
-    const effectiveResizeValue = titleResizeValue
-      || imageScaleResizeValue
-      || (!titleAttr ? (storedResizeValue || rememberedResizeValue) : '')
-    const effectiveResizeOrigin = !titleResizeValue && imageScaleResizeValue
-      ? 'imagescale'
-      : (!titleAttr && storedResizeValue && storedResizeOrigin === 'imagescale'
-        ? storedResizeOrigin
-        : '')
+    // A title hidden by this helper is still a title hint on subsequent passes.
+    const activeTitleResize = titleAttr ? titleResizeValue : autoHiddenResizeTitle?.resizeValue || ''
+    const dataResize = titleAttr ? '' : storedResizeValue
+    const resizeValue = activeTitleResize || dataResize
 
     const removeTitle = autoHideResizeTitle && !!titleResizeValue
     if (removeTitle) {
@@ -1706,36 +1474,34 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
         title: titleAttr,
         resizeValue,
       })
-      if (resizeDataAttr && resizeValue) setAttrIfChanged(img, resizeDataAttr, resizeValue)
       removeAttrIfPresent(img, 'title')
     } else if (titleAttr) {
       setAttrIfChanged(img, 'title', titleAttr)
       autoHiddenResizeTitleByImage.delete(img)
     }
     if (resizeDataAttr) {
-      if (effectiveResizeValue) {
-        setAttrIfChanged(img, resizeDataAttr, effectiveResizeValue)
-      } else if ((titleAttr && !removeTitle) || (storedTitle && !storedResizeValue) || (!titleAttr && !storedResizeValue)) {
-        removeAttrIfPresent(img, resizeDataAttr)
+      const useImageScale = imageScaleResizeValue && !(resizeEnabled && resizeValue)
+      const effectiveResizeValue = useImageScale ? imageScaleResizeValue : resizeValue
+      const fromImageScale = useImageScale || (dataResize && storedFromScale)
+      if (useImageScale) {
+        if (!managedScale || previousScale.value !== imageScaleResizeValue) {
+          managedImageScaleByImage.set(img, { attr: resizeDataAttr, value: imageScaleResizeValue })
+        }
+      } else if (previousScale) {
+        managedImageScaleByImage.delete(img)
       }
-    }
-    if (resizeOriginDataAttr) {
-      if (effectiveResizeValue && effectiveResizeOrigin) {
-        setAttrIfChanged(img, resizeOriginDataAttr, effectiveResizeOrigin)
-      } else {
-        removeAttrIfPresent(img, resizeOriginDataAttr)
-      }
-    }
-    if (!removeTitle && !titleAttr && !storedResizeValue) {
-      autoHiddenResizeTitleByImage.delete(img)
+      if (effectiveResizeValue) setAttrIfChanged(img, resizeDataAttr, effectiveResizeValue)
+      else removeAttrIfPresent(img, resizeDataAttr)
+      if (fromImageScale) setAttrIfChanged(img, resizeOriginDataAttr, 'imagescale')
+      else removeAttrIfPresent(img, resizeOriginDataAttr)
     }
     let managedSupplementalState = managedSupplementalAttrsByImage.get(img)
     if (asyncDecodeEnabled || lazyLoadEnabled || managedSupplementalState) {
       if (!managedSupplementalState) {
         managedSupplementalState = { decoding: false, loading: false }
       }
-      syncManagedAttr(img, managedSupplementalState, 'decoding', asyncDecodeEnabled, 'async', 'decoding')
-      syncManagedAttr(img, managedSupplementalState, 'loading', lazyLoadEnabled, 'lazy', 'loading')
+      syncManagedAttr(img, managedSupplementalState, 'decoding', asyncDecodeEnabled, 'async')
+      syncManagedAttr(img, managedSupplementalState, 'loading', lazyLoadEnabled, 'lazy')
       if (managedSupplementalState.decoding || managedSupplementalState.loading) {
         managedSupplementalAttrsByImage.set(img, managedSupplementalState)
       } else {
@@ -1749,47 +1515,59 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
     const scaleSuffixValue = scaleSuffixInfo?.value || ''
     if (scaleSuffixValue) setAttrIfChanged(img, defaultScaleSuffixDataAttr, scaleSuffixValue)
     else removeAttrIfPresent(img, defaultScaleSuffixDataAttr)
-    let shouldKeepPendingDimensions = false
-    if (
-      keepPreviousDimensionsDuringResizeEdit
+    const shouldKeepPendingDimensions = keepPreviousDimensionsDuringResizeEdit
       && resizeHintState === 'pending'
-      && previousResizeHintStateInfo
-      && previousResizeHintStateInfo.sizeSrc === sizeSrc
-    ) {
-      const currentWidth = readPositiveIntAttr(img, 'width')
-      const currentHeight = readPositiveIntAttr(img, 'height')
-      shouldKeepPendingDimensions = currentWidth > 0 && currentHeight > 0
-    }
-    if (shouldKeepPendingDimensions) {
-      markSkippedImage(img, loadSrc, finalSrc, displaySrc)
+      && previousResizeHintStateInfo?.sizeSrc === sizeSrc
+      && readPositiveIntAttr(img, 'width') > 0
+      && readPositiveIntAttr(img, 'height') > 0
+    if (!enableSizeProbe || shouldKeepPendingDimensions || !sizeSrc || !imgExtReg.test(stripQueryHash(sizeSrc))) {
+      pendingProbeByImage.delete(img)
+      summary.skipped += 1
       rememberResizeHintState(img, resizeHintState, sizeSrc)
-      continue
-    }
-    if (!sizeSrc || !imgExtReg.test(sizeSrc)) {
-      markSkippedImage(img, loadSrc, finalSrc, displaySrc)
-      rememberResizeHintState(img, resizeHintState, sizeSrc)
-      continue
-    }
-    if (!enableSizeProbe) {
-      markSkippedImage(img, loadSrc, finalSrc, displaySrc)
-      rememberResizeHintState(img, resizeHintState, sizeSrc)
+      emitImageProcessed(img, 'skipped', 0, 0, loadSrc, finalSrc, displaySrc)
       continue
     }
 
-    const promise = probeImage(img, loadSrc, imgName, scaleSuffixInfo, resizeValue, finalSrc, displaySrc).then((status) => {
-      if (status === 'sized') summary.sized += 1
-      else if (status === 'timeout') summary.timeout += 1
-      else if (status === 'failed') summary.failed += 1
-      else summary.skipped += 1
+    // Loads can be shared. Each transform has its own promise, even for the same URL.
+    const promise = resolveProbeResult(loadSrc).then(({ status, naturalWidth, naturalHeight }) => {
+      const current = pendingProbeByImage.get(img) === promise
+      if (current) pendingProbeByImage.delete(img)
+      // The editor can change the element before the observer's next batch.
+      if (!current || getAttr(img, 'src') !== (setDomSrc ? displaySrc : currentSrcAttr)
+        || (resizeEnabled && getAttr(img, 'title') !== (removeTitle ? '' : titleAttr))) {
+        summary.skipped += 1
+        return
+      }
+      let width = 0
+      let height = 0
+      if (status === 'sized') {
+        const sized = setImgSize(
+          imgName,
+          { width: naturalWidth, height: naturalHeight },
+          scaleSuffixEnabled,
+          resizeEnabled,
+          resizeValue,
+          imageScale,
+          conditionalResize,
+          scaleSuffixInfo,
+          resizeValue
+        )
+        width = sized.width
+        height = sized.height
+        setAttrIfChanged(img, 'width', width)
+        setAttrIfChanged(img, 'height', height)
+      }
+      summary[status] += 1
       rememberResizeHintState(img, resizeHintState, sizeSrc)
-      return status
+      emitImageProcessed(img, status, width, height, loadSrc, finalSrc, displaySrc)
     })
+    pendingProbeByImage.set(img, promise)
     summary.pending += 1
     if (tasks) tasks.push(promise)
     else promise.catch(() => {})
   }
 
-  if (tasks) {
+  if (tasks?.length) {
     await Promise.allSettled(tasks)
     summary.pending = 0
   }
@@ -1800,6 +1578,7 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
 const startObserver = async (root, contextOrOptions = {}, markdownCont = '') => {
   if (!root) throw new Error('[renderer-image(dom)] root element is required')
   if (typeof MutationObserver !== 'function') {
+    rejectRemovedOptions(contextOrOptions)
     return { disconnect: () => {} }
   }
   const contextSeedOptions = contextOrOptions && contextOrOptions.opt
@@ -1820,7 +1599,7 @@ const startObserver = async (root, contextOrOptions = {}, markdownCont = '') => 
   let pendingAll = false
   const pendingImages = new Set()
   const rootNode = root.documentElement || root.body || root
-  const metaObserverTarget = resolveMetaObserverTarget(root)
+  const metaObserverTarget = context.opt.readMeta ? resolveMetaObserverTarget(root) : null
   const isWithinObservedRoot = (img) => {
     if (rootNode && typeof rootNode.contains === 'function') {
       return rootNode === img || rootNode.contains(img)
@@ -1835,7 +1614,7 @@ const startObserver = async (root, contextOrOptions = {}, markdownCont = '') => 
   let observer = null
   let observerAttributeFilter = []
   let observedImgAttributes = new Set(normalizeObserveAttributeFilter(context?.opt?.observeAttributeFilter))
-  let observeDebounceMs = normalizeNonNegativeNumber(context?.opt?.observeDebounceMs, 0)
+  let observeDebounceMs = normalizeNonNegativeNumber(context?.opt?.observeDebounceMs)
   const hasSameObserverFilter = (current, next) => {
     if (current.length !== next.length) return false
     for (const item of next) {
@@ -1871,7 +1650,7 @@ const startObserver = async (root, contextOrOptions = {}, markdownCont = '') => 
   }
   const refreshObserverConfig = () => {
     observedImgAttributes = new Set(normalizeObserveAttributeFilter(context?.opt?.observeAttributeFilter))
-    observeDebounceMs = normalizeNonNegativeNumber(context?.opt?.observeDebounceMs, 0)
+    observeDebounceMs = normalizeNonNegativeNumber(context?.opt?.observeDebounceMs)
   }
 
   const runProcess = async () => {
@@ -2064,8 +1843,9 @@ const runInPreview = async (setup = {}) => {
   const markdownCont = typeof markdownValue === 'string' ? markdownValue : ''
   const observe = !!observeValue
   const providedContext = contextValue && contextValue.opt ? contextValue : null
+  if (providedContext) rejectRemovedOptions(option)
 
-  const context = providedContext || await createContext(markdownCont, option, root)
+  const context = providedContext || buildContext(markdownCont, option, root)
   const summary = await applyImageTransforms(root, context)
   const observer = observe ? await startObserver(root, context, markdownCont) : null
   return { context, summary, observer }
@@ -2077,6 +1857,7 @@ const runInPreview = async (setup = {}) => {
  */
 const applyImageTransformsToString = async (htmlString, contextOrOptions = {}, markdownCont = '') => {
   if (typeof DOMParser === 'undefined') {
+    rejectRemovedOptions(contextOrOptions)
     throw new Error('[renderer-image(dom)] DOMParser is not available.')
   }
   const parser = new DOMParser()
@@ -2092,9 +1873,7 @@ const shouldSuppressNoopWarning = (option) => {
   return false
 }
 const mditRendererImageBrowser = (_md, _option) => {
-  if (_option && Object.prototype.hasOwnProperty.call(_option, 'noUpscale')) {
-    failRemovedNoUpscaleOption()
-  }
+  rejectRemovedOptions(_option)
   if (warnedDefaultExport || shouldSuppressNoopWarning(_option)) return Promise.resolve()
   if (typeof console !== 'undefined' && console && typeof console.warn === 'function') {
     console.warn('[renderer-image(dom)] Default export is a no-op in the browser. Use createContext/applyImageTransforms/startObserver/runInPreview instead.')

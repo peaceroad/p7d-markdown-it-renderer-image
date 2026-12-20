@@ -30,7 +30,6 @@ export { classifyResizeHint } from './script/img-util.js'
 
 const globalFailedImgLoads = new Set()
 const globalMissingMdPathWarnings = new Set()
-const emptyImgData = Object.freeze({})
 const globalLogSetMaxEntries = 2048
 const yamlFrontmatterFence = '---\n'
 const defaultScaleSuffixDataAttr = 'data-img-scale-suffix'
@@ -105,12 +104,14 @@ const getRemoteFetchTargets = (value) => {
   return [`https:${value}`, `http:${value}`]
 }
 const getRemoteFailureMessage = (src, failure) => {
-  const triedMultipleSchemes = isProtocolRelativeUrl(src)
-  if (!triedMultipleSchemes && failure?.type === 'status') {
-    return `[renderer-image] Can't load image (HTTP ${failure.status}): ${src}`
+  if (failure.type === 'too-large') {
+    return `[renderer-image] Skip image (too large: ${failure.contentLength} bytes): ${src}`
   }
-  if (triedMultipleSchemes) {
+  if (isProtocolRelativeUrl(src)) {
     return `[renderer-image] Can't load image: ${src} (tried https and http)`
+  }
+  if (failure.type === 'status') {
+    return `[renderer-image] Can't load image (HTTP ${failure.status}): ${src}`
   }
   return `[renderer-image] Can't load image: ${src}`
 }
@@ -130,46 +131,25 @@ const getRemoteImgData = (src, timeout, remoteMaxBytes) => {
       if (Number.isFinite(contentLength) && remoteMaxBytes && contentLength > remoteMaxBytes) {
         return { type: 'too-large', contentLength }
       }
-      try {
-        const buffer = response.buffer()
-        if (remoteMaxBytes && buffer.length > remoteMaxBytes) {
-          return { type: 'too-large', contentLength: buffer.length }
-        }
-        return { type: 'success', data: getImageDimensions(buffer, parseDimensions) }
-      } catch {
-        lastFailure = { type: 'decode' }
+      const buffer = response.buffer()
+      if (remoteMaxBytes && buffer.length > remoteMaxBytes) {
+        return { type: 'too-large', contentLength: buffer.length }
       }
+      return { type: 'success', data: getImageDimensions(buffer, parseDimensions) }
     } catch {
       lastFailure = { type: 'fetch' }
     }
   }
   return lastFailure || { type: 'fetch' }
 }
-const addToBoundedSet = (set, key, maxEntries = globalLogSetMaxEntries) => {
-  if (!set || set.has(key)) return
-  set.add(key)
-  if (maxEntries > 0 && set.size > maxEntries) {
-    const oldest = set.values().next().value
-    if (typeof oldest !== 'undefined') set.delete(oldest)
-  }
-}
-const shouldLogLoadError = (cacheKey, failedSet, suppressLoadErrors, suppressByType) => (
-  !suppressLoadErrors
-  && !suppressByType
-  && !failedSet.has(cacheKey)
-  && !globalFailedImgLoads.has(cacheKey)
-)
-const markLoadErrorLogged = (cacheKey, failedSet) => {
-  failedSet.add(cacheKey)
-  addToBoundedSet(globalFailedImgLoads, cacheKey)
-}
-const setCache = (cache, key, value, maxEntries) => {
-  if (maxEntries === 0) return
-  cache.set(key, value)
-  if (maxEntries && cache.size > maxEntries) {
-    const firstKey = cache.keys().next().value
-    cache.delete(firstKey)
-  }
+const shouldLogOnce = (context, globalSet, key) => {
+  if (globalSet.has(key) || context.logged?.has(key)) return false
+  // Keep this render deduplicated even if the global set evicts an entry.
+  context.logged ??= new Set()
+  context.logged.add(key)
+  globalSet.add(key)
+  if (globalSet.size > globalLogSetMaxEntries) globalSet.delete(globalSet.values().next().value)
+  return true
 }
 const normalizeNonNegativeNumberOption = (value, fallback, name, integer = false) => {
   if (Number.isFinite(value) && value >= 0) {
@@ -201,19 +181,21 @@ const resolveRenderFrontmatter = (state, md) => {
   return null
 }
 
+const localPathFromFileUrl = (url) => {
+  try {
+    return fileURLToPath(url)
+  } catch {
+    return ''
+  }
+}
 const resolveMdDir = (value) => {
   if (!value) return ''
-  let text = String(value)
-  if (isFileUrl(text)) {
-    try {
-      text = fileURLToPath(text)
-    } catch {
-      return ''
-    }
-  }
+  const input = String(value)
+  const text = isFileUrl(input) ? localPathFromFileUrl(input) : input
+  if (!text) return ''
   try {
-    const stat = fs.statSync(text)
-    return stat.isDirectory() ? text : path.dirname(text)
+    const stat = fs.statSync(text, { throwIfNoEntry: false })
+    if (stat) return stat.isDirectory() ? text : path.dirname(text)
   } catch {
     // fall back to heuristics when the path does not exist
   }
@@ -222,76 +204,58 @@ const resolveMdDir = (value) => {
   return text
 }
 
-const getLocalImgSrc = (imgSrc, mdDir) => {
-  if (!imgSrc) return ''
-  if (isFileUrl(imgSrc)) {
-    try {
-      return fileURLToPath(imgSrc)
-    } catch {
-      return ''
-    }
+const resolveLocalImagePath = (context, srcBase, cacheMax) => {
+  if (srcBase === context.lastLocalSrc) return context.lastLocalPath
+  const resolved = path.resolve(context.mdDir, safeDecodeUri(srcBase).replace(/\\/g, '/'))
+  // Reuse only the last resolution. Relative directories can depend on process.cwd().
+  if (cacheMax > 0 && path.isAbsolute(context.mdDir)) {
+    context.lastLocalSrc = srcBase
+    context.lastLocalPath = resolved
   }
-  if (mdDir === '') return ''
-  const cleanSrc = stripQueryHash(imgSrc)
-  const decodedSrc = safeDecodeUri(cleanSrc)
-  return path.resolve(mdDir, decodedSrc.replace(/[/\\]/g, path.sep))
+  return resolved
 }
 
-const getImgData = (src, isRemote, timeout, cache, cacheMax, failedSet, suppressLoadErrors, suppressLocalErrors, suppressRemoteErrors, remoteMaxBytes) => {
+const getImgData = (src, isRemote, context, opt) => {
   const cacheKey = `${isRemote ? 'remote' : 'local'}:${src}`
-  if (cacheMax !== 0) {
-    const cached = cache.get(cacheKey)
-    if (cached !== undefined) return cached
-  }
-  if (isRemote) {
-    const remoteResult = getRemoteImgData(src, timeout, remoteMaxBytes)
-    if (remoteResult.type === 'too-large') {
-      if (shouldLogLoadError(cacheKey, failedSet, suppressLoadErrors, suppressRemoteErrors)) {
-        console.error(`[renderer-image] Skip image (too large: ${remoteResult.contentLength} bytes): ${src}`)
-        markLoadErrorLogged(cacheKey, failedSet)
-      }
-      setCache(cache, cacheKey, emptyImgData, cacheMax)
-      return emptyImgData
-    }
-    if (remoteResult.type !== 'success') {
-      if (shouldLogLoadError(cacheKey, failedSet, suppressLoadErrors, suppressRemoteErrors)) {
-        console.error(getRemoteFailureMessage(src, remoteResult))
-        markLoadErrorLogged(cacheKey, failedSet)
-      }
-      setCache(cache, cacheKey, emptyImgData, cacheMax)
-      return emptyImgData
-    }
-    const data = remoteResult.data
-    setCache(cache, cacheKey, data, cacheMax)
-    return data
-  }
-  try {
-    const data = getLocalImageDimensions(src)
-    setCache(cache, cacheKey, data, cacheMax)
-    return data
-  } catch {
-    if (shouldLogLoadError(cacheKey, failedSet, suppressLoadErrors, suppressLocalErrors)) {
-      console.error("[renderer-image] Can't load image: " + src)
-      markLoadErrorLogged(cacheKey, failedSet)
-    }
-    setCache(cache, cacheKey, emptyImgData, cacheMax)
-    return emptyImgData
-  }
-}
+  const cached = context.imgDataCache?.get(cacheKey)
+  if (cached !== undefined) return cached
 
+  // Cache failed loads as null so a miss (undefined) stays distinguishable.
+  let data
+  let remoteResult
+  if (isRemote) {
+    remoteResult = getRemoteImgData(src, opt.remoteTimeout, opt.remoteMaxBytes)
+    data = remoteResult.type === 'success' ? remoteResult.data : null
+  } else {
+    try {
+      data = getLocalImageDimensions(src)
+    } catch {
+      data = null
+    }
+  }
+  if (!data && opt.suppressErrors !== 'all' && opt.suppressErrors !== (isRemote ? 'remote' : 'local')) {
+    if (shouldLogOnce(context, globalFailedImgLoads, cacheKey)) {
+      console.error(isRemote ? getRemoteFailureMessage(src, remoteResult) : `[renderer-image] Can't load image: ${src}`)
+    }
+  }
+  if (opt.cacheMax > 0) {
+    context.imgDataCache ??= new Map()
+    const { imgDataCache } = context
+    imgDataCache.set(cacheKey, data)
+    if (imgDataCache.size > opt.cacheMax) imgDataCache.delete(imgDataCache.keys().next().value)
+  }
+  return data
+}
 
 const mditRendererImage = (md, option) => {
-  const safeOption = option && typeof option === 'object' ? { ...option } : null
-  if (safeOption && Object.prototype.hasOwnProperty.call(safeOption, 'noUpscale')) {
+  const opt = { ...defaultNodeOptions, ...(option && typeof option === 'object' ? option : null) }
+  if (Object.prototype.hasOwnProperty.call(opt, 'noUpscale')) {
     throw new Error('[renderer-image] noUpscale option was removed. Image sizes are always capped to intrinsic dimensions.')
   }
   if (md?.[rendererImageInstalledKey]) {
     console.warn('[renderer-image] Plugin already installed on this markdown-it instance. Create a new instance to use different options.')
     return
   }
-
-  const opt = { ...defaultNodeOptions }
-  if (safeOption) Object.assign(opt, safeOption)
 
   if (!['none', 'all', 'local', 'remote'].includes(opt.suppressErrors)) {
     console.warn(`[renderer-image] Invalid suppressErrors value: ${opt.suppressErrors}. Using 'none'.`)
@@ -301,17 +265,13 @@ const mditRendererImage = (md, option) => {
     console.warn(`[renderer-image] ${message}`)
   })
   opt.cacheMax = normalizeNonNegativeNumberOption(opt.cacheMax, defaultNodeOptions.cacheMax, 'cacheMax', true)
-  opt.remoteTimeout = normalizeNonNegativeNumberOption(opt.remoteTimeout, defaultNodeOptions.remoteTimeout, 'remoteTimeout')
+  // sync-fetch accepts integer milliseconds. Only an explicit zero disables the timeout.
+  opt.remoteTimeout = Math.ceil(normalizeNonNegativeNumberOption(opt.remoteTimeout, defaultNodeOptions.remoteTimeout, 'remoteTimeout'))
   opt.remoteMaxBytes = normalizeNonNegativeNumberOption(opt.remoteMaxBytes, defaultNodeOptions.remoteMaxBytes, 'remoteMaxBytes')
 
   const imgExtReg = buildImageExtensionRegExp(opt.checkImgExtensions)
   const remoteSizeEnabled = !opt.disableRemoteSize
-  const hasOptMdPath = !!opt.mdPath
-  const resolvedOptMdDir = hasOptMdPath ? resolveMdDir(opt.mdPath) : ''
-  const suppressErrorMode = opt.suppressErrors
-  const suppressLoadErrors = suppressErrorMode === 'all'
-  const suppressLocalErrors = suppressErrorMode === 'local' || suppressLoadErrors
-  const suppressRemoteErrors = suppressErrorMode === 'remote' || suppressLoadErrors
+  const resolvedOptMdDir = opt.mdPath ? resolveMdDir(opt.mdPath) : undefined
   const resolveSrcEnabled = opt.resolveSrc
   const outputUrlMode = opt.outputUrlMode
   const hasOptUrlImageBase = !!opt.urlImageBase
@@ -319,9 +279,6 @@ const mditRendererImage = (md, option) => {
   const autoHideResizeTitle = opt.autoHideResizeTitle
   const asyncDecodeEnabled = opt.asyncDecode
   const lazyLoadEnabled = opt.lazyLoad
-  const cacheMax = opt.cacheMax
-  const remoteTimeout = opt.remoteTimeout
-  const remoteMaxBytes = opt.remoteMaxBytes
   const scaleSuffixEnabled = opt.scaleSuffix
   const conditionalResize = normalizeConditionalResize(opt.conditionalResize, (message) => {
     console.warn(`[renderer-image] ${message}`)
@@ -343,96 +300,79 @@ const mditRendererImage = (md, option) => {
     writable: false,
   })
 
-  const processImageToken = (token, fmContext, ensureRenderState, ensureRenderMdDir) => {
-    const srcRaw = token.attrGet('src') || ''
+  const createRenderContext = (state) => {
+    const frontmatter = resolveRenderFrontmatter(state, md)
+    const hasFrontmatter = hasOwnEnumerableKeys(frontmatter)
+    const parsed = hasFrontmatter ? getFrontmatter(frontmatter, {
+      onWarning: (message) => console.warn(`[renderer-image] ${message}`),
+    }) : null
+    const rewriteSrc = resolveSrcEnabled && (hasFrontmatter || hasOptUrlImageBase)
+    return {
+      rewriteSrc,
+      lid: parsed?.lid,
+      imageScale: parsed?.imageScale,
+      imageScaleResizeValue: parsed?.imageScaleResizeValue,
+      imageBase: rewriteSrc ? resolveImageBase({
+        url: parsed?.url,
+        urlimage: parsed?.urlimage,
+        urlimagebase: parsed?.urlimagebase || opt.urlImageBase,
+      }) : '',
+      mdDir: resolvedOptMdDir,
+      imgDataCache: null,
+      logged: null,
+    }
+  }
+
+  const processImageToken = (token, context, state) => {
+    const originalSrc = token.attrGet('src')
+    const srcRaw = originalSrc || ''
     const srcBase = stripQueryHash(srcRaw)
-    const srcSuffix = srcRaw.slice(srcBase.length)
-    let src = srcBase
-    const titleRaw = token.attrGet('title')
+    const titleRaw = resizeEnabled ? token.attrGet('title') : null
     const isProtocolRelative = isProtocolRelativeUrl(srcBase)
-    const hasScheme = !isProtocolRelative && hasUriScheme(srcBase)
-    const isRemote = isProtocolRelative || (hasScheme && isHttpUrl(srcBase))
-    const isFile = hasScheme && isFileUrl(srcBase)
-    const isLocal = !isProtocolRelative && !hasScheme
+    const isLocal = !isProtocolRelative && !hasUriScheme(srcBase)
+    const { imageScale, imageScaleResizeValue, imageBase, lid } = context
 
-    const {
-      parsedFrontmatter,
-      imageScale,
-      imageScaleResizeValue,
-      shouldParseFrontmatter,
-      imageBase,
-    } = fmContext
-
-    if (resolveSrcEnabled && src && shouldParseFrontmatter) {
-      const { lid } = parsedFrontmatter
-      if (isLocal) {
-        if (lid) {
-          if (src.startsWith(lid)) {
-            src = src.substring(lid.length)
-          } else if (src.startsWith('./') && ('.' + src).startsWith(lid)) {
-            src = ('.' + src).substring(lid.length)
-          }
+    let resolvedSrc = srcRaw
+    if (context.rewriteSrc && isLocal && srcBase) {
+      let src = srcBase
+      if (lid) {
+        if (src.startsWith(lid)) {
+          src = src.substring(lid.length)
+        } else if (src.startsWith('./') && src.startsWith(lid, 2)) {
+          src = src.slice(2 + lid.length)
         }
-        if (imageBase && !src.startsWith('/')) {
-          src = `${imageBase}${src}`
-        }
-        src = normalizeRelativePath(src)
       }
+      if (imageBase && !src.startsWith('/')) src = imageBase + src
+      resolvedSrc = normalizeRelativePath(src) + srcRaw.slice(srcBase.length)
     }
 
-    const resolvedSrc = src + srcSuffix
     const finalSrc = applyOutputUrlMode(safeDecodeUri(resolvedSrc), outputUrlMode)
-    const titleResizeValue = resizeEnabled ? normalizeResizeValue(titleRaw) : ''
+    const titleResizeValue = titleRaw ? normalizeResizeValue(titleRaw) : ''
 
-    const isValidExt = imgExtReg.test(srcBase)
-    let imgName = ''
-    let scaleSuffixInfo = null
-    if (scaleSuffixEnabled) {
-      imgName = getImageName(srcBase)
-      scaleSuffixInfo = getScaleSuffixInfo(imgName)
-    }
+    const imgName = scaleSuffixEnabled ? getImageName(srcBase) : ''
+    const scaleSuffixInfo = scaleSuffixEnabled ? getScaleSuffixInfo(imgName) : null
     const scaleSuffixValue = scaleSuffixInfo?.value || ''
     if (scaleSuffixValue) token.attrSet(defaultScaleSuffixDataAttr, scaleSuffixValue)
     else removeTokenAttr(token, defaultScaleSuffixDataAttr)
 
-    if (isValidExt) {
-      const warningKey = srcBase || srcRaw
+    if (imgExtReg.test(srcBase)) {
+      const isRemote = isProtocolRelative || (!isLocal && isHttpUrl(srcBase))
       let srcPath = ''
       if (isRemote) {
-        if (remoteSizeEnabled) {
-          srcPath = srcRaw
-        }
-      } else if (isLocal || isFile) {
-        srcPath = getLocalImgSrc(srcBase, isLocal ? ensureRenderMdDir() : '')
-      }
-
-      if (!srcPath && isLocal) {
-        const { missingMdPathWarnings } = ensureRenderState()
-        if (!missingMdPathWarnings.has(warningKey) && !globalMissingMdPathWarnings.has(warningKey)) {
+        if (remoteSizeEnabled) srcPath = srcRaw
+      } else if (isLocal) {
+        context.mdDir ??= resolveMdDir(state.env?.mdPath)
+        if (context.mdDir) {
+          srcPath = resolveLocalImagePath(context, srcBase, opt.cacheMax)
+        } else if (shouldLogOnce(context, globalMissingMdPathWarnings, `missing:${srcBase}`)) {
           console.warn(`[renderer-image] Set mdPath in options or env to read local image dimensions: ${srcRaw}`)
-          missingMdPathWarnings.add(warningKey)
-          addToBoundedSet(globalMissingMdPathWarnings, warningKey)
         }
+      } else if (isFileUrl(srcBase)) {
+        srcPath = localPathFromFileUrl(srcBase)
       }
 
-      let imgData = emptyImgData
-      if (srcPath) {
-        const { imgDataCache, failedImgLoads } = ensureRenderState()
-        imgData = getImgData(
-          srcPath,
-          isRemote,
-          remoteTimeout,
-          imgDataCache,
-          cacheMax,
-          failedImgLoads,
-          suppressLoadErrors,
-          suppressLocalErrors,
-          suppressRemoteErrors,
-          remoteMaxBytes
-        )
-      }
-
-      if (imgData?.width !== undefined) {
+      const imgData = srcPath && getImgData(srcPath, isRemote, context, opt)
+      if (imgData) {
         const { width, height } = setImgSize(
           imgName,
           imgData,
@@ -449,23 +389,15 @@ const mditRendererImage = (md, option) => {
       }
     }
 
-    token.attrSet('src', finalSrc)
+    if (finalSrc !== originalSrc) token.attrSet('src', finalSrc)
     token.attrSet('alt', token.content || '')
 
-    const effectiveResizeValue = titleResizeValue || imageScaleResizeValue || ''
-    const effectiveResizeOrigin = !titleResizeValue && imageScaleResizeValue ? 'imagescale' : ''
-    const removeTitle = autoHideResizeTitle && !!titleResizeValue
-    if (titleRaw && !removeTitle) {
-      token.attrSet('title', titleRaw)
-    } else if (removeTitle) {
-      removeTokenAttr(token, 'title')
-    }
+    if (autoHideResizeTitle && titleResizeValue) removeTokenAttr(token, 'title')
     if (resizeDataAttr) {
+      const effectiveResizeValue = titleResizeValue || imageScaleResizeValue
       if (effectiveResizeValue) token.attrSet(resizeDataAttr, effectiveResizeValue)
       else removeTokenAttr(token, resizeDataAttr)
-    }
-    if (resizeOriginDataAttr) {
-      if (effectiveResizeOrigin) token.attrSet(resizeOriginDataAttr, effectiveResizeOrigin)
+      if (!titleResizeValue && imageScaleResizeValue) token.attrSet(resizeOriginDataAttr, 'imagescale')
       else removeTokenAttr(token, resizeOriginDataAttr)
     }
     if (asyncDecodeEnabled) token.attrSet('decoding', 'async')
@@ -474,67 +406,18 @@ const mditRendererImage = (md, option) => {
 
   md.core.ruler.after('replacements', 'renderer_image', (state) => {
     const tokens = state.tokens || []
-    let renderState = null
-    let fmContext = null
-    let renderMdDir = resolvedOptMdDir
-    let renderMdDirResolved = hasOptMdPath
-
-    const ensureRenderState = () => {
-      if (renderState) return renderState
-      renderState = {
-        imgDataCache: new Map(),
-        failedImgLoads: new Set(),
-        missingMdPathWarnings: new Set(),
-      }
-      return renderState
-    }
-
-    const ensureRenderMdDir = () => {
-      if (renderMdDirResolved) return renderMdDir
-      const envMdPath = state?.env?.mdPath
-      renderMdDir = envMdPath ? resolveMdDir(envMdPath) : ''
-      renderMdDirResolved = true
-      return renderMdDir
-    }
-
-    const ensureFrontmatterContext = () => {
-      if (fmContext) return fmContext
-      const frontmatter = resolveRenderFrontmatter(state, md)
-      const hasFrontmatter = hasOwnEnumerableKeys(frontmatter)
-      const shouldParseFrontmatter = hasFrontmatter || hasOptUrlImageBase
-      const parsedFrontmatter = hasFrontmatter
-        ? (getFrontmatter(frontmatter || {}, {
-          onWarning: (message) => console.warn(`[renderer-image] ${message}`),
-        }) || {})
-        : {}
-      const imageScale = shouldParseFrontmatter ? parsedFrontmatter.imageScale : null
-      const imageScaleResizeValue = shouldParseFrontmatter ? parsedFrontmatter.imageScaleResizeValue : ''
-      const imageBase = shouldParseFrontmatter
-        ? resolveImageBase({
-          url: parsedFrontmatter.url,
-          urlimage: parsedFrontmatter.urlimage,
-          urlimagebase: parsedFrontmatter.urlimagebase || opt.urlImageBase,
-        })
-        : ''
-
-      fmContext = {
-        shouldParseFrontmatter,
-        parsedFrontmatter,
-        imageScale,
-        imageScaleResizeValue,
-        imageBase,
-      }
-      return fmContext
-    }
+    let context
 
     for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex += 1) {
       const token = tokens[tokenIndex]
-      if (token.type !== 'inline' || !token.children) continue
+      if (token.type !== 'inline') continue
       const children = token.children
+      if (!children) continue
       for (let childIndex = 0; childIndex < children.length; childIndex += 1) {
         const child = children[childIndex]
         if (child.type === 'image') {
-          processImageToken(child, ensureFrontmatterContext(), ensureRenderState, ensureRenderMdDir)
+          context ??= createRenderContext(state)
+          processImageToken(child, context, state)
         }
       }
     }
