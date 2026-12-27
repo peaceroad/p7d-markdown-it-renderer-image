@@ -11,6 +11,8 @@ A markdown-it image plugin plus a browser DOM helper.
 npm i @peaceroad/markdown-it-renderer-image
 ```
 
+For classes, IDs and other attributes in Markdown, see [Optional Markdown attributes](#optional-markdown-attributes).
+
 ## Quick Start
 
 ### Node (markdown-it)
@@ -355,7 +357,17 @@ Important limit:
 
 ## Optional Markdown attributes
 
-Register one attrs plugin on the Markdown parser. Both registration orders work with the Node plugin. The DOM helper receives the attributes already present on the image.
+This plugin works without attrs. For Markdown attributes, install upstream `markdown-it-attrs` or the `@peaceroad/markdown-it-attrs` fork in your application. Register just one, before or after the Node plugin. If your parser already uses attrs, keep that registration.
+
+```js
+import mdit from 'markdown-it'
+import attrs from 'markdown-it-attrs'
+import rendererImage from '@peaceroad/markdown-it-renderer-image'
+
+const md = mdit().use(attrs).use(rendererImage, { mdPath: process.cwd(), disableRemoteSize: true })
+```
+
+To use the fork, change the `attrs` import to `@peaceroad/markdown-it-attrs`. The browser helper reads the resulting HTML attributes. It needs no attrs package.
 
 ```md
 ![Photo](cat.jpg){.pic loading=eager decoding=sync}
@@ -366,7 +378,7 @@ With the figure plugin and `imageOnlyParagraphWithoutCaption: true`, the image k
 
 Both runtimes add `loading` and `decoding` only when absent, even if an existing value is empty. Successful sizing still writes `width` and `height`. Markdown image descriptions supply the rendered alt text.
 
-For quoted braces such as `![Photo](x.jpg){title="a}b"} next`, `@peaceroad/markdown-it-attrs` 5.0.1-p7d.2 keeps only the following space and `next` as text. Upstream `markdown-it-attrs` 5.0.1 also leaves `b"}` in the text. Attribute parsing and filtering belong to the selected package.
+**Braces inside quoted values.** For `![Photo](x.jpg){title="a}b"} next`, both packages set the image title to `a}b`. Upstream `markdown-it-attrs` 5.0.1 also leaves `b"}` before `next`. The fork `@peaceroad/markdown-it-attrs` 5.0.1-p7d.2 leaves only the space and `next` after the image. The selected attrs package handles parsing and filtering.
 
 ## With `@peaceroad/markdown-it-figure-with-p-caption`
 
