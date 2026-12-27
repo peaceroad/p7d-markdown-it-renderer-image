@@ -2672,96 +2672,34 @@ await runTest(68, 'startObserver watches head meta for container roots', async (
   }
 })
 
-// Test 69: plugin-managed loading/decoding are removed when options are disabled
-await runTest(69, 'plugin-managed loading/decoding are rolled back on disable', async () => {
-  const images = [
-    new MockElement('img', { src: 'cat.jpg', alt: 'cat' })
-  ]
-  const originalDocument = global.document
-  global.document = createMockDocument(images)
-
-  try {
-    const mod = await loadDomModule()
-    await mod.applyImageTransforms(global.document, {
-      enableSizeProbe: false,
-      lazyLoad: true,
-      asyncDecode: true,
+// Tests 69–70.5: track each supplemental attribute separately across updates.
+for (const [id, title, attrs] of [
+  [69, 'plugin-managed loading/decoding are rolled back on disable', {}],
+  [70, 'author loading/decoding are preserved on disable', { loading: 'lazy', decoding: 'async' }],
+  [70.5, 'empty author loading/decoding attributes are preserved', { loading: '', decoding: '' }],
+  [70.6, 'author loading and managed decoding stay independent', { loading: 'eager' }],
+]) {
+  await runTest(id, title, async () => {
+    const img = new MockElement('img', { src: 'cat.jpg', alt: 'cat', ...attrs })
+    const doc = createMockDocument([img])
+    const { applyImageTransforms } = await loadDomModule()
+    const update = enabled => applyImageTransforms(doc, {
+      enableSizeProbe: false, lazyLoad: enabled, asyncDecode: enabled,
     })
-    assert.strictEqual(images[0].getAttribute('loading'), 'lazy')
-    assert.strictEqual(images[0].getAttribute('decoding'), 'async')
-
-    await mod.applyImageTransforms(global.document, {
-      enableSizeProbe: false,
-      lazyLoad: false,
-      asyncDecode: false,
-    })
-    assert.strictEqual(images[0].getAttribute('loading'), '')
-    assert.strictEqual(images[0].getAttribute('decoding'), '')
-  } finally {
-    global.document = originalDocument
-  }
-})
-
-// Test 70: author-provided loading/decoding survive option disable
-await runTest(70, 'author loading/decoding are preserved on disable', async () => {
-  const images = [
-    new MockElement('img', { src: 'cat.jpg', alt: 'cat', loading: 'lazy', decoding: 'async' })
-  ]
-  const originalDocument = global.document
-  global.document = createMockDocument(images)
-
-  try {
-    const mod = await loadDomModule()
-    await mod.applyImageTransforms(global.document, {
-      enableSizeProbe: false,
-      lazyLoad: true,
-      asyncDecode: true,
-    })
-    await mod.applyImageTransforms(global.document, {
-      enableSizeProbe: false,
-      lazyLoad: false,
-      asyncDecode: false,
-    })
-    assert.strictEqual(images[0].getAttribute('loading'), 'lazy')
-    assert.strictEqual(images[0].getAttribute('decoding'), 'async')
-  } finally {
-    global.document = originalDocument
-  }
-})
-
-// Test 70.5: empty author attributes remain author-owned
-await runTest(70.5, 'empty author loading/decoding attributes are preserved', async () => {
-  const images = [
-    new MockElement('img', { src: 'cat.jpg', alt: 'cat', loading: '', decoding: '' })
-  ]
-  const originalDocument = global.document
-  global.document = createMockDocument(images)
-
-  try {
-    const mod = await loadDomModule()
-    await mod.applyImageTransforms(global.document, {
-      enableSizeProbe: false,
-      lazyLoad: true,
-      asyncDecode: true,
-    })
-    assert.strictEqual(images[0].attributes.has('loading'), true)
-    assert.strictEqual(images[0].attributes.has('decoding'), true)
-    assert.strictEqual(images[0].getAttribute('loading'), '')
-    assert.strictEqual(images[0].getAttribute('decoding'), '')
-
-    await mod.applyImageTransforms(global.document, {
-      enableSizeProbe: false,
-      lazyLoad: false,
-      asyncDecode: false,
-    })
-    assert.strictEqual(images[0].attributes.has('loading'), true)
-    assert.strictEqual(images[0].attributes.has('decoding'), true)
-    assert.strictEqual(images[0].getAttribute('loading'), '')
-    assert.strictEqual(images[0].getAttribute('decoding'), '')
-  } finally {
-    global.document = originalDocument
-  }
-})
+    await update(true)
+    assert.strictEqual(img.attributes.get('loading'), attrs.loading ?? 'lazy')
+    assert.strictEqual(img.attributes.get('decoding'), attrs.decoding ?? 'async')
+    await update(false)
+    assert.strictEqual(img.attributes.get('loading'), attrs.loading)
+    assert.strictEqual(img.attributes.get('decoding'), attrs.decoding)
+    await update(true)
+    img.setAttribute('decoding', 'sync')
+    await update(true)
+    await update(false)
+    assert.strictEqual(img.attributes.get('loading'), attrs.loading)
+    assert.strictEqual(img.attributes.get('decoding'), 'sync')
+  })
+}
 
 // Test 71: hidden resize titles are restored when auto-hide is disabled
 await runTest(71, 'auto-hidden resize title is restored when autoHideResizeTitle turns off', async () => {
@@ -3088,13 +3026,97 @@ await runTest(83, 'edits to src or resize before the observer runs invalidate pe
   withPendingProbes(async (probes, { applyImageTransforms }) => {
     const a = new MockElement('img', { src: 'cat.jpg' })
     const b = new MockElement('img', { src: 'cat.jpg', title: 'resize:50%' })
-    const first = applyImageTransforms([a, b], { resize: true })
+    const c = new MockElement('img', { src: 'cat.jpg', 'data-size': '50%' })
+    const options = { resize: true, resizeDataAttr: 'data-size' }
+    const first = applyImageTransforms([a, b, c], options)
     a.setAttribute('src', 'other.jpg')
     b.setAttribute('title', 'resize:25%')
+    c.setAttribute('data-size', '25%')
     probes[0].onload()
-    assert.strictEqual((await first).skipped, 2)
-    assert.strictEqual(a.getAttribute('width'), '')
-    assert.strictEqual(b.getAttribute('width'), '')
+    assert.strictEqual((await first).skipped, 3)
+    for (const img of [a, b, c]) assert.strictEqual(img.getAttribute('width'), '')
+    const next = applyImageTransforms([b, c], options)
+    probes[1].onload()
+    assert.strictEqual((await next).sized, 2)
+    for (const img of [b, c]) assert.strictEqual(img.getAttribute('width'), '200')
   }))
+
+await runTest(83.5, 'resize callbacks can edit the source or title before sizing', () =>
+  withPendingProbes(async (probes, { applyImageTransforms }) => {
+    const title = new MockElement('img', { src: 'cat.jpg', title: 'caption' })
+    const hint = new MockElement('img', { src: 'cat.jpg', title: 'resize:50%' })
+    const src = new MockElement('img', { src: 'cat.jpg', title: 'resize:50%' })
+    const data = new MockElement('img', { src: 'cat.jpg', 'data-img-resize': '50%' })
+    const first = applyImageTransforms(title, { resize: true })
+    const edits = await applyImageTransforms([title, hint, src, data], {
+      resize: true,
+      onResizeHintEditingStateChange(img) {
+        if (img === src) img.setAttribute('src', 'other.jpg')
+        else if (img === data) img.setAttribute('data-img-resize', '25%')
+        else img.setAttribute('title', 'resize:25%')
+      },
+    })
+    assert.strictEqual(edits.skipped, 4)
+    assert.strictEqual(data.getAttribute('data-img-resize'), '25%')
+    assert.strictEqual(probes.length, 1)
+    assert.strictEqual(title.getAttribute('title'), 'resize:25%')
+    assert.strictEqual(hint.getAttribute('title'), 'resize:25%')
+    assert.strictEqual(src.getAttribute('title'), 'resize:50%')
+    assert.strictEqual(hint.getAttribute('data-img-resize'), '')
+    probes[0].onload()
+    assert.strictEqual((await first).skipped, 1)
+    assert.strictEqual(title.getAttribute('width'), '')
+    const next = applyImageTransforms(hint, { resize: true })
+    probes[1].onload()
+    assert.strictEqual((await next).sized, 1)
+    assert.strictEqual(hint.getAttribute('width'), '200')
+  }))
+
+await runTest(84, 'reuse image attributes from a Markdown preview', async () => {
+  const { default: mdit } = await import('markdown-it')
+  const { applyImageTransforms } = await loadDomModule()
+  for (const name of ['markdown-it-attrs', '@peaceroad/markdown-it-attrs']) {
+    const { default: attrs } = await import(name)
+    const md = mdit().use(attrs)
+    const tokens = md.parseInline('![図](x.jpg){.pic #photo loading=eager decoding=sync title="a}b"} 次', {})
+    md.renderer.renderInline(tokens[0].children, md.options, {})
+    const img = new MockElement('img', Object.fromEntries(tokens[0].children[0].attrs))
+    const original = new Map(img.attributes)
+    assert.equal(img.getAttribute('title'), 'a}b')
+    assert.equal(img.getAttribute('class'), 'pic')
+    for (const enabled of [true, false, true]) {
+      await applyImageTransforms(img, {
+        lazyLoad: enabled, asyncDecode: enabled, enableSizeProbe: false, setDomSrc: false,
+      })
+      assert.deepEqual(img.attributes, original)
+    }
+  }
+})
+
+await runTest(85, 'resize edits and removal on the same image', async () => {
+  for (const autoHideResizeTitle of [true, false]) {
+    const img = new MockElement('img', { src: 'cat.jpg' })
+    const states = []
+    const options = {
+      resize: true, autoHideResizeTitle, keepPreviousDimensionsDuringResizeEdit: true,
+      onResizeHintEditingStateChange: (_, info) => states.push(info.state),
+    }
+    for (const [hint, width, height] of [['50%', 400, 300], ['25%', 200, 150], ['75%', 600, 450],
+      ['', 600, 450], ['40%', 320, 240]]) {
+      img.setAttribute('title', 'resize:' + hint)
+      await testSetImageAttributes([img], options)
+      await testSetImageAttributes([img], options)
+      assert.strictEqual(img.getAttribute('width'), String(width))
+      assert.strictEqual(img.getAttribute('height'), String(height))
+      assert.strictEqual(img.getAttribute('data-img-resize'), hint)
+    }
+    img.removeAttribute(autoHideResizeTitle ? 'data-img-resize' : 'title')
+    await testSetImageAttributes([img], options)
+    assert.strictEqual(img.getAttribute('width'), '800')
+    assert.strictEqual(img.getAttribute('height'), '600')
+    assert.strictEqual(img.getAttribute('data-img-resize'), '')
+    assert.deepStrictEqual(states, ['valid', 'pending', 'valid', 'empty'])
+  }
+})
 
 console.log('All tests passed')

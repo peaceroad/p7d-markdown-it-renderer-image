@@ -158,12 +158,12 @@ const normalizeNonNegativeNumberOption = (value, fallback, name, integer = false
   console.warn(`[renderer-image] Invalid ${name} value: ${value}. Using ${fallback}.`)
   return fallback
 }
-const hasOwnEnumerableKeys = (value) => {
-  if (!value || typeof value !== 'object') return false
+const nonEmptyFrontmatter = (value) => {
+  if (!value || typeof value !== 'object') return null
   for (const key in value) {
-    if (Object.prototype.hasOwnProperty.call(value, key)) return true
+    if (Object.prototype.hasOwnProperty.call(value, key)) return value
   }
-  return false
+  return null
 }
 const sourceStartsWithFrontmatter = (value) => {
   return typeof value === 'string' && (value === '---' || value.startsWith(yamlFrontmatterFence))
@@ -171,14 +171,12 @@ const sourceStartsWithFrontmatter = (value) => {
 const resolveRenderFrontmatter = (state, md) => {
   const env = state?.env
   if (env && Object.prototype.hasOwnProperty.call(env, 'frontmatter')) {
-    return env.frontmatter
+    return nonEmptyFrontmatter(env.frontmatter)
   }
   // Fall back to md-scoped metadata only for documents that actually look like
   // they carry YAML frontmatter in this render, to avoid cross-render leakage.
   if (!sourceStartsWithFrontmatter(state?.src)) return null
-  if (hasOwnEnumerableKeys(md?.frontmatter)) return md.frontmatter
-  if (hasOwnEnumerableKeys(md?.meta)) return md.meta
-  return null
+  return nonEmptyFrontmatter(md?.frontmatter) ?? nonEmptyFrontmatter(md?.meta)
 }
 
 const localPathFromFileUrl = (url) => {
@@ -302,11 +300,10 @@ const mditRendererImage = (md, option) => {
 
   const createRenderContext = (state) => {
     const frontmatter = resolveRenderFrontmatter(state, md)
-    const hasFrontmatter = hasOwnEnumerableKeys(frontmatter)
-    const parsed = hasFrontmatter ? getFrontmatter(frontmatter, {
+    const parsed = frontmatter ? getFrontmatter(frontmatter, {
       onWarning: (message) => console.warn(`[renderer-image] ${message}`),
     }) : null
-    const rewriteSrc = resolveSrcEnabled && (hasFrontmatter || hasOptUrlImageBase)
+    const rewriteSrc = resolveSrcEnabled && (!!frontmatter || hasOptUrlImageBase)
     return {
       rewriteSrc,
       lid: parsed?.lid,
@@ -400,8 +397,18 @@ const mditRendererImage = (md, option) => {
       if (!titleResizeValue && imageScaleResizeValue) token.attrSet(resizeOriginDataAttr, 'imagescale')
       else removeTokenAttr(token, resizeOriginDataAttr)
     }
-    if (asyncDecodeEnabled) token.attrSet('decoding', 'async')
-    if (lazyLoadEnabled) token.attrSet('loading', 'lazy')
+    // As in the DOM helper, even an empty author attribute takes priority.
+    if (asyncDecodeEnabled || lazyLoadEnabled) {
+      let addDecoding = asyncDecodeEnabled
+      let addLoading = lazyLoadEnabled
+      for (let i = 0; i < token.attrs.length && (addDecoding || addLoading); i++) {
+        const name = token.attrs[i][0]
+        if (addDecoding && name.length === 8 && name.toLowerCase() === 'decoding') addDecoding = false
+        if (addLoading && name.length === 7 && name.toLowerCase() === 'loading') addLoading = false
+      }
+      if (addDecoding) token.attrPush(['decoding', 'async'])
+      if (addLoading) token.attrPush(['loading', 'lazy'])
+    }
   }
 
   md.core.ruler.after('replacements', 'renderer_image', (state) => {

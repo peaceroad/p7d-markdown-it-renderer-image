@@ -749,18 +749,17 @@ const removeAttrIfPresent = (element, name) => {
   if (!hasAttr(element, name)) return
   element.removeAttribute(name)
 }
-const syncManagedAttr = (img, managedState, attrName, enabled, expectedValue) => {
-  if (enabled && !hasAttr(img, attrName)) {
-    if (typeof img.setAttribute !== 'function') return
-    img.setAttribute(attrName, expectedValue)
-    managedState[attrName] = true
-    return
+const syncManagedAttr = (img, managed, name, enabled, value) => {
+  if (managed.has(img)) {
+    if (getAttr(img, name) === value) {
+      if (enabled) return
+      if (typeof img.removeAttribute === 'function') img.removeAttribute(name)
+    }
+    managed.delete(img)
   }
-  if (!managedState[attrName]) return
-  if (getAttr(img, attrName) !== expectedValue) managedState[attrName] = false
-  else if (!enabled) {
-    removeAttrIfPresent(img, attrName)
-    managedState[attrName] = false
+  if (enabled && !hasAttr(img, name) && typeof img.setAttribute === 'function') {
+    img.setAttribute(name, value)
+    managed.add(img)
   }
 }
 const parseJsonSafe = (value) => {
@@ -786,8 +785,9 @@ const allowedLoadSrcStrategies = new Set(['output', 'raw', 'display'])
 const probeCacheByOwner = new WeakMap()
 const pendingProbeByImage = new WeakMap()
 const resizeHintStateByImage = new WeakMap()
-const managedSupplementalAttrsByImage = new WeakMap()
-const autoHiddenResizeTitleByImage = new WeakMap()
+const managedDecoding = new WeakSet()
+const managedLoading = new WeakSet()
+const managedResizeTitleByImage = new WeakMap()
 const managedImageScaleByImage = new WeakMap()
 const managedSrcByImage = new WeakMap()
 const createSummary = (total = 0) => ({
@@ -1402,6 +1402,7 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       }
     }
 
+    const expectedSrc = setDomSrc ? displaySrc : currentSrcAttr
     const previousResizeHintStateInfo = tracksResizeHintState
       ? (resizeHintStateByImage.get(img) || null)
       : null
@@ -1409,12 +1410,8 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       resizeHintStateByImage.delete(img)
     }
 
-    let titleAttr = getAttr(img, 'title')
-    let autoHiddenResizeTitle = autoHiddenResizeTitleByImage.get(img) || null
-    if (autoHiddenResizeTitle && titleAttr && titleAttr !== autoHiddenResizeTitle.title) {
-      autoHiddenResizeTitleByImage.delete(img)
-      autoHiddenResizeTitle = null
-    }
+    const currentTitle = getAttr(img, 'title')
+    const previousTitle = managedResizeTitleByImage.get(img)
     const storedTitle = resizeDataAttr ? getAttr(img, resizeDataAttr) : ''
     let storedResizeValue = ''
     if (storedTitle) {
@@ -1428,20 +1425,22 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
     if (storedFromScale && (imageScale || managedScale)) {
       storedResizeValue = ''
     }
-    if (!titleAttr && autoHiddenResizeTitle) {
-      const restoreAllowed = !resizeEnabled || !autoHideResizeTitle
-      const matchesStoredResize = !storedResizeValue || storedResizeValue === autoHiddenResizeTitle.resizeValue
-      if (!matchesStoredResize) {
-        autoHiddenResizeTitleByImage.delete(img)
-        autoHiddenResizeTitle = null
-      } else if (restoreAllowed) {
-        titleAttr = autoHiddenResizeTitle.title
-        setAttrIfChanged(img, 'title', titleAttr)
+    // A hidden title survives our own removal. Clearing a visible title or
+    // its only remaining metadata must also clear the old resize hint.
+    let titleAttr = currentTitle
+    if (previousTitle && !currentTitle) {
+      const sameAttr = resizeDataAttr && previousTitle.attr === resizeDataAttr
+      const matches = storedResizeValue === previousTitle.normalizedResizeValue
+      if (previousTitle.hidden && !hasAttr(img, 'title') && (matches || (!sameAttr && !storedTitle))) {
+        titleAttr = previousTitle.title
+      } else if (sameAttr && matches) {
+        storedResizeValue = ''
       }
     }
-    const resizeHintInfo = resizeEnabled && titleAttr
-      ? classifyResizeHint(titleAttr)
-      : emptyResizeHintInfo
+    let resizeHintInfo = emptyResizeHintInfo
+    if (resizeEnabled && titleAttr) {
+      resizeHintInfo = previousTitle?.title === titleAttr ? previousTitle : classifyResizeHint(titleAttr)
+    }
     const { state: resizeHintState, normalizedResizeValue: titleResizeValue } = resizeHintInfo
     if (hasResizeHintEditingStateHook) {
       const previousState = previousResizeHintStateInfo ? previousResizeHintStateInfo.state : null
@@ -1454,6 +1453,8 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
             height: previousResizeHintStateInfo.height,
           }
           : null
+        // Retire the old probe before a hook can start a new transform.
+        pendingProbeByImage.delete(img)
         safeInvokeHook(onResizeHintEditingStateChange, img, {
           state: resizeHintState,
           previousState,
@@ -1461,27 +1462,34 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
           normalizedResizeValue: titleResizeValue,
           previousSize,
         }, 'onResizeHintEditingStateChange', suppressAllErrors)
+        if (getAttr(img, 'title') !== currentTitle || getAttr(img, 'src') !== expectedSrc
+          || (resizeDataAttr && getAttr(img, resizeDataAttr) !== storedTitle)) {
+          summary.skipped += 1
+          continue
+        }
       }
     }
-    // A title hidden by this helper is still a title hint on subsequent passes.
-    const activeTitleResize = titleAttr ? titleResizeValue : autoHiddenResizeTitle?.resizeValue || ''
     const dataResize = titleAttr ? '' : storedResizeValue
-    const resizeValue = activeTitleResize || dataResize
-
+    const resizeValue = titleResizeValue || dataResize
     const removeTitle = autoHideResizeTitle && !!titleResizeValue
-    if (removeTitle) {
-      autoHiddenResizeTitleByImage.set(img, {
-        title: titleAttr,
-        resizeValue,
-      })
-      removeAttrIfPresent(img, 'title')
-    } else if (titleAttr) {
-      setAttrIfChanged(img, 'title', titleAttr)
-      autoHiddenResizeTitleByImage.delete(img)
+    if (titleResizeValue && (removeTitle || resizeDataAttr)) {
+      if (previousTitle !== resizeHintInfo || previousTitle.hidden !== removeTitle || previousTitle.attr !== resizeDataAttr) {
+        managedResizeTitleByImage.set(img, {
+          title: titleAttr, hidden: removeTitle, attr: resizeDataAttr,
+          state: resizeHintState, normalizedResizeValue: titleResizeValue,
+        })
+      }
+    } else if (previousTitle) {
+      managedResizeTitleByImage.delete(img)
     }
+    if (removeTitle) {
+      if (currentTitle) removeAttrIfPresent(img, 'title')
+    } else if (titleAttr !== currentTitle) {
+      setAttrIfChanged(img, 'title', titleAttr)
+    }
+    const useImageScale = imageScaleResizeValue && !(resizeEnabled && resizeValue)
+    const effectiveResizeValue = useImageScale ? imageScaleResizeValue : resizeValue
     if (resizeDataAttr) {
-      const useImageScale = imageScaleResizeValue && !(resizeEnabled && resizeValue)
-      const effectiveResizeValue = useImageScale ? imageScaleResizeValue : resizeValue
       const fromImageScale = useImageScale || (dataResize && storedFromScale)
       if (useImageScale) {
         if (!managedScale || previousScale.value !== imageScaleResizeValue) {
@@ -1495,19 +1503,8 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       if (fromImageScale) setAttrIfChanged(img, resizeOriginDataAttr, 'imagescale')
       else removeAttrIfPresent(img, resizeOriginDataAttr)
     }
-    let managedSupplementalState = managedSupplementalAttrsByImage.get(img)
-    if (asyncDecodeEnabled || lazyLoadEnabled || managedSupplementalState) {
-      if (!managedSupplementalState) {
-        managedSupplementalState = { decoding: false, loading: false }
-      }
-      syncManagedAttr(img, managedSupplementalState, 'decoding', asyncDecodeEnabled, 'async')
-      syncManagedAttr(img, managedSupplementalState, 'loading', lazyLoadEnabled, 'lazy')
-      if (managedSupplementalState.decoding || managedSupplementalState.loading) {
-        managedSupplementalAttrsByImage.set(img, managedSupplementalState)
-      } else {
-        managedSupplementalAttrsByImage.delete(img)
-      }
-    }
+    syncManagedAttr(img, managedDecoding, 'decoding', asyncDecodeEnabled, 'async')
+    syncManagedAttr(img, managedLoading, 'loading', lazyLoadEnabled, 'lazy')
 
     const sizeSrc = finalSrc || srcRaw || loadSrc
     const imgName = scaleSuffixEnabled ? getImageName(sizeSrc) : ''
@@ -1533,8 +1530,9 @@ const applyImageTransforms = async (root, contextOrOptions = {}, markdownCont = 
       const current = pendingProbeByImage.get(img) === promise
       if (current) pendingProbeByImage.delete(img)
       // The editor can change the element before the observer's next batch.
-      if (!current || getAttr(img, 'src') !== (setDomSrc ? displaySrc : currentSrcAttr)
-        || (resizeEnabled && getAttr(img, 'title') !== (removeTitle ? '' : titleAttr))) {
+      if (!current || getAttr(img, 'src') !== expectedSrc
+        || (resizeEnabled && getAttr(img, 'title') !== (removeTitle ? '' : titleAttr))
+        || (resizeEnabled && resizeDataAttr && getAttr(img, resizeDataAttr) !== effectiveResizeValue)) {
         summary.skipped += 1
         return
       }
@@ -1766,6 +1764,8 @@ const startObserver = async (root, contextOrOptions = {}, markdownCont = '') => 
           ? mutation.attributeName.toLowerCase()
           : ''
         if (isImageNode(target) && observedImgAttributes.has(attributeName)) {
+          // Hiding a resize hint is not another edit.
+          if (attributeName === 'title' && managedResizeTitleByImage.get(target)?.hidden && !hasAttr(target, 'title')) continue
           pendingImages.add(target)
           shouldSchedule = true
           continue

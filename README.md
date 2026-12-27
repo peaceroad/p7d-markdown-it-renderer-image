@@ -85,6 +85,8 @@ observer?.disconnect()
 
 ### 1) VS Code live preview (low load)
 
+This preset skips size probes. For live updates to `width` and `height`, use the [resize preview example](#editing-a-resize-hint-in-a-preview).
+
 ```js
 await runInPreview({
   root: document,
@@ -178,7 +180,7 @@ SVG sizing reads only the root `<svg>` start tag. It uses positive absolute `wid
 - `probeNegativeCacheTtlMs` (default: `0`): Failure/timeout cache TTL (ms).
 - `keepPreviousDimensionsDuringResizeEdit` (default: `false`): While resize title is in a `pending` state, keep current `width`/`height` when `src` is unchanged and size attrs already exist.
 - `onImageProcessed` (default: `null`): Hook: `(imgEl, info) => {}`.
-- `onResizeHintEditingStateChange` (default: `null`): Hook called on resize hint state transitions: `(imgEl, { state, previousState, title, normalizedResizeValue, previousSize }) => {}`.
+- `onResizeHintEditingStateChange` receives `(imgEl, { state, previousState, title, normalizedResizeValue, previousSize })` when the resize hint changes state. If the callback edits `src`, `title` or the resize data attribute synchronously, the current pass counts the image as skipped. The observer or the next call to `applyImageTransforms` processes the edit.
 - `suppressNoopWarning` (default: `false`): Silence browser default-export warning.
 
 Additional DOM behavior:
@@ -189,6 +191,31 @@ Additional DOM behavior:
 - While the helper still owns an image's `src`, it retains the original markdown URL across `previewMode` changes. A later external `src` edit takes ownership and becomes the new raw source.
 - Author-provided `loading` / `decoding` attributes, including explicitly empty attributes, are not overwritten or removed when their corresponding options change.
 - An auto-hidden resize title remains effective across repeated transforms even when `resizeDataAttr: ''` disables resize metadata attributes.
+
+### Editing a resize hint in a preview
+
+For a 400 × 300 image, changing the title in `![Photo](cat.jpg "resize:50%")` to `resize:25%` changes the dimensions from 200 × 150 to 100 × 75. On Node, enable `resize: true` and render the edited Markdown again.
+
+In a browser, start the observer once on the preview container. The default filter watches `title`. If the host hides that title and updates only the resize attribute, include the configured `resizeDataAttr` in the filter as shown below.
+
+```js
+import { runInPreview } from '@peaceroad/markdown-it-renderer-image/script/set-img-attributes.js'
+
+const { observer } = await runInPreview({
+  root: document,
+  observe: true,
+  resize: true,
+  enableSizeProbe: true,
+  keepPreviousDimensionsDuringResizeEdit: true,
+  observeAttributeFilter: ['src', 'title', 'alt', 'data-img-resize'],
+})
+
+// Call observer.disconnect() when the preview closes.
+```
+
+While you type an incomplete hint such as `resize:`, this setup keeps the previous dimensions if the image source stays the same. To clear the hint, remove the visible title or, when hidden, remove `data-img-resize`. The [usual size rules](#size-calculation-workflow) then apply. Without an observer, call `applyImageTransforms` after each edit.
+
+Read the new dimensions in `onImageProcessed` when `info.status === 'sized'`. Moving from one valid percentage to another keeps the same editing state, so it does not trigger `onResizeHintEditingStateChange`.
 
 ## Frontmatter Resolution Workflow
 
@@ -311,19 +338,35 @@ Recommendations for extension hosts (for example VS Code):
 - Let DOM helper handle preview sizing.
 
 Important limit:
-- `remoteMaxBytes` can prevent decoding oversized downloaded buffers, but it can only prevent the download itself when `content-length` is present.
+- `sync-fetch` buffers the response before the plugin can check its headers. `remoteMaxBytes` limits the data accepted for dimension parsing. Use `disableRemoteSize: true` to avoid remote downloads by this plugin.
 - Protocol-relative remote images (`//cdn.example.com/cat.jpg`) are measured with `https:` first and then `http:` if HTTPS fails. The emitted `src` itself is not rewritten by this fallback.
 
 ## Testing
 
-- `npm test` (Node plugin + YAML/frontmatter tests)
-- `npm run test:script` (DOM helper tests)
+- `npm test` covers Node rendering, optional attrs and figure integration, YAML frontmatter and image dimensions.
+- `npm run test:script` covers DOM transforms, callbacks, observers and overlapping probes with mocks.
+- After rebuilding with `node example/build-preview-bundle.mjs`, open [the local preview](example/preview.html) to check the full-size and half-size images.
 
 ## VS Code / Webview Notes
 
 - Webview blocks raw `file://` access.
 - For local probing in Webview, provide `lmd` as a webview URI (for example via `asWebviewUri`).
 - If `previewMode: 'markdown'` is used in Webview, relative paths may not resolve; prefer `previewMode: 'output'` there.
+
+## Optional Markdown attributes
+
+Register one attrs plugin on the Markdown parser. Both registration orders work with the Node plugin. The DOM helper receives the attributes already present on the image.
+
+```md
+![Photo](cat.jpg){.pic loading=eager decoding=sync}
+{#panel .wide}
+```
+
+With the figure plugin and `imageOnlyParagraphWithoutCaption: true`, the image keeps `pic`, `eager` and `sync`. The figure gets `id="panel"` and the additional class `wide`. Without figure conversion the block attributes belong to the paragraph.
+
+Both runtimes add `loading` and `decoding` only when absent, even if an existing value is empty. Successful sizing still writes `width` and `height`. Markdown image descriptions supply the rendered alt text.
+
+For quoted braces such as `![Photo](x.jpg){title="a}b"} next`, `@peaceroad/markdown-it-attrs` 5.0.1-p7d.2 keeps only the following space and `next` as text. Upstream `markdown-it-attrs` 5.0.1 also leaves `b"}` in the text. Attribute parsing and filtering belong to the selected package.
 
 ## With `@peaceroad/markdown-it-figure-with-p-caption`
 
@@ -340,4 +383,4 @@ Do not overload title with both caption text and resize hints.
 - DOM:
   - For editing-heavy preview: `enableSizeProbe: false`
   - If probing is needed: tune `observeDebounceMs` and probe cache TTLs
-  - If only metadata transform is needed: `setDomSrc: false`
+  - For metadata alone, set both `setDomSrc: false` and `enableSizeProbe: false`.
